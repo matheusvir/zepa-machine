@@ -561,7 +561,11 @@ func (f *kernelFixture) runMapPage(page uint32) (frame uint32, found bool) {
 	}
 	switch f.m.registers[w9] {
 	case 0:
-		return f.m.registers[w7] & pteFrameMask, true
+		frame := f.m.registers[w7] & pteFrameMask
+		if got := f.get(pteAddr); got != isPteMappedMask|frame {
+			f.t.Fatalf("map_page PTE %#x = %#x, want %#x", pteAddr, got, isPteMappedMask|frame)
+		}
+		return frame, true
 	case 1:
 		if got := f.m.registers[w1]; got != kernelPageThreshold {
 			f.t.Fatalf("map_page threshold W1=%#x, want %#x", got, kernelPageThreshold)
@@ -620,14 +624,24 @@ func TestKernelControlFrameSelection(t *testing.T) {
 			},
 		},
 		{
-			name:  "hole before first free",
+			name:  "backfilled hole below high-water",
 			exact: true,
 			shape: func(f *kernelFixture) []uint32 {
 				tail := f.firstFreeFrame()
-				hole := tail / 2
+				hole := tail
+				// Legitimate back-fill hole in user space: allocate two user
+				// frames to move the high-water mark, then release the lower
+				// one. A high-water rover reports exhaustion; only a
+				// scan-from-word-0 allocator finds the hole.
+				f.reserveFrames(tail, 2)
 				f.releaseFrames(hole, 1)
-				f.reserveFrames(tail+1, f.frameCount()-tail-1)
-				return []uint32{hole, tail, frameSelectionNone}
+				f.reserveFrames(tail+2, f.frameCount()-tail-2)
+				for frame := uint32(0); frame < tail; frame++ {
+					if !f.frameReserved(frame) {
+						f.t.Fatalf("backfilled hole: reserved frame %d became free", frame)
+					}
+				}
+				return []uint32{hole, frameSelectionNone}
 			},
 		},
 	}
@@ -783,6 +797,89 @@ func TestKernelControlInputExceptionUserEntry(t *testing.T) {
 	}
 	if got, want := f.m.memory[physical:physical+4], sample[:4]; string(got) != string(want) {
 		t.Fatalf("first user instruction %x, want %x", got, want)
+	}
+}
+
+// TestKernelControlPageFaultValidRestore raises a real user page fault and
+// executes through map_page, zero-fill and page_fault_restore to MRET. PID 1
+// is used so the PCB-stride construction (0x300050) is load-bearing: with PID
+// 0 the MUL by stride is zero and a mutated stride would still pass.
+func TestKernelControlPageFaultValidRestore(t *testing.T) {
+	f := newKernelFixture(t)
+	f.identityPCBPages(0, 1)
+	f.prepareFrameSelection()
+	f.put(uint32(GlobalAddress(GlobalMaxProcessesOffset)), 2)
+	f.put(uint32(GlobalAddress(GlobalRunningPIDOffset)), 1)
+	const faultPC = uint32(0x8000)
+	const faultEFA = uint32(0x5000)
+	f.m.registers[pc] = faultPC
+	f.m.registers[sr] = 56 // user, interrupts enabled, MMU enabled
+	f.m.registers[efa] = faultEFA
+	if _, ok := f.m.lookupPhysical(faultEFA, 4); ok {
+		t.Fatalf("fault address %#x already mapped", faultEFA)
+	}
+	// Pre-dirty the frame map_page will pick so zero-fill must clear it.
+	dirtyFrame := f.firstFreeFrame()
+	dirtyPhys := dirtyFrame * pageSize
+	for off := uint32(0); off < pageSize; off += 4 {
+		binary.LittleEndian.PutUint32(f.m.memory[dirtyPhys+off:], 0xA5A5A5A5)
+	}
+	pcbPC := uint32(PCBVectorStart) + 1*PCBStride + uint32(PCBProgramCounterOffset)
+	f.put(pcbPC, 0xDEAD0000)
+	f.enterException(pageFaultExc, "page_fault_exc", controlExceptionSteps)
+	s := f.runner("page fault escaped kernel")
+	s.runBudget("page_fault_exc", 200_000, "page fault step budget", func(inst Instruction, _ uint32) bool {
+		return inst.opcode == MRET
+	})
+	if got := f.get(pcbPC); got != faultPC-4 {
+		t.Fatalf("PCB[1].PC = %#x, want %#x (EPC-4)", got, faultPC-4)
+	}
+	phys, ok := f.m.lookupPhysical(faultEFA, 4)
+	if !ok {
+		t.Fatalf("fault page %#x still unmapped after valid restore", faultEFA)
+	}
+	for off := uint32(0); off < pageSize; off += 4 {
+		base := phys &^ (pageSize - 1)
+		if got := binary.LittleEndian.Uint32(f.m.memory[base+off:]); got != 0 {
+			t.Fatalf("zero-fill word %#x = %#x, want 0", base+off, got)
+		}
+	}
+	if got := f.m.registers[pc]; got != faultPC-4 {
+		t.Fatalf("CPU PC = %#x, want %#x", got, faultPC-4)
+	}
+	if got := f.m.registers[sr]; got != 56 {
+		t.Fatalf("CPU SR = %#x, want %#x", got, 56)
+	}
+}
+
+// TestKernelControlPageFaultKill executes the fault kill leg for a user-mode
+// access to a kernel address. It pins the duplicate stride construction in
+// page_fault_kill (sackOS/kernel.asm:900-904): PID 1 keeps the MUL
+// load-bearing so a mutated #80 still fails.
+func TestKernelControlPageFaultKill(t *testing.T) {
+	f := newKernelFixture(t)
+	f.identityPCBPages(0, 1)
+	f.prepareFrameSelection()
+	f.put(uint32(GlobalAddress(GlobalMaxProcessesOffset)), 2)
+	f.put(uint32(GlobalAddress(GlobalRunningPIDOffset)), 1)
+	const faultPC = uint32(0x8000)
+	const faultEFA = uint32(0xC0001000)
+	f.m.registers[pc] = faultPC
+	f.m.registers[sr] = 56
+	f.m.registers[efa] = faultEFA
+	pcbW9 := uint32(PCBVectorStart) + 1*PCBStride + uint32(PCBW9Offset)
+	f.put(pcbW9, 0)
+	f.enterException(pageFaultExc, "page_fault_exc", controlExceptionSteps)
+	killPC, ok := f.labels["kill"]
+	if !ok {
+		t.Fatal("missing label kill")
+	}
+	s := f.runner("page fault kill escaped kernel")
+	s.runBudget("page_fault_kill", 50_000, "page fault kill step budget", func(_ Instruction, _ uint32) bool {
+		return f.m.registers[pc] == kernelBoundary+killPC
+	})
+	if got := f.get(pcbW9); got != 3 {
+		t.Fatalf("PCB[1].W9 = %#x, want 3", got)
 	}
 }
 

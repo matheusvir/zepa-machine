@@ -37,9 +37,9 @@ func putFullControl(m *Machine, offset, value uint32) {
 }
 
 // putFullBootstrap prepares bootstrap metadata only: magic, version,
-// capabilities, bases, executable length and finally Ready. It does not write
-// the executable payload at ControlExecutableBytesOffset; F2-16 owns that
-// payload and its execution readiness.
+// capabilities, bases and executable length. It leaves Ready clear because the
+// executable payload at ControlExecutableBytesOffset is deferred to F2-16;
+// publishing Ready with a length but no bytes would violate control_contract.md.
 func putFullBootstrap(m *Machine, version, controlBase, imageBase, bufferBase uint32) {
 	off := ControlBootstrapOffset
 	putFullControl(m, off+BootstrapMagicOffset, ControlMagic)
@@ -49,7 +49,7 @@ func putFullBootstrap(m *Machine, version, controlBase, imageBase, bufferBase ui
 	putFullControl(m, off+BootstrapImagePhysicalOffset, imageBase)
 	putFullControl(m, off+BootstrapBufferPhysicalOffset, bufferBase)
 	putFullControl(m, off+BootstrapExecutableLengthOffset, ZEPAInstructionBytes)
-	putFullControl(m, off+BootstrapReadyOffset, 1)
+	putFullControl(m, off+BootstrapReadyOffset, 0)
 }
 
 // putFullDescriptor writes descriptor metadata and publishes Valid last, after
@@ -110,7 +110,7 @@ func TestKernelControlFullTierRecords(t *testing.T) {
 		{"bootstrap.buffer_base", control + ControlBootstrapOffset + BootstrapBufferPhysicalOffset, uint32(TransferBufferStart)},
 		{"bootstrap.executable_length", control + ControlBootstrapOffset + BootstrapExecutableLengthOffset, ZEPAInstructionBytes},
 		{"bootstrap.executable_payload_unpublished", control + ControlExecutableBytesOffset, 0},
-		{"bootstrap.ready", control + ControlBootstrapOffset + BootstrapReadyOffset, 1},
+		{"bootstrap.ready", control + ControlBootstrapOffset + BootstrapReadyOffset, 0},
 		{"descriptor.image_id", control + ControlImageDescriptorOffset + DescriptorImageIDOffset, 0x1234},
 		{"descriptor.length", control + ControlImageDescriptorOffset + DescriptorLengthOffset, 8},
 		{"descriptor.base", control + ControlImageDescriptorOffset + DescriptorPhysicalBaseOffset, uint32(ImageWindowStart) + ImageLengthPrefixBytes},
@@ -155,7 +155,7 @@ func TestKernelControlFullTierSafePoint(t *testing.T) {
 	}
 	putFullBootstrap(m, ControlProtocolVersion, uint32(ControlRegionStart), uint32(ImageWindowStart), uint32(TransferBufferStart))
 	if !m.atSafePointLocked() {
-		t.Fatal("published magic with ready status must be a safe point")
+		t.Fatal("published magic without bootstrap ready must remain a safe point")
 	}
 
 	putFullControl(m, ControlStatusOffset+StatusReadyOffset, 0)
