@@ -93,6 +93,49 @@ setup:
     
     setup_end_populate_bitmap:
 
+    ; Console communication frame (F1-03 / INT-06 #48 §3.2):
+    ;   Physical [0x3012A000, 0x3012B000), kernel VA 0xF012A000, size 0x1000.
+    ;   CON_IN_HEAD=0x000, CON_IN_TAIL=0x004, CON_IN_FLAGS=0x008, CON_IN_BUF=0x010 (1024 B)
+    ;   CON_OUT_HEAD=0x410, CON_OUT_TAIL=0x414, CON_OUT_FLAGS=0x418, CON_OUT_BUF=0x420 (1024 B)
+    ;
+    ; Mark frame 0x3012A in the F2-01 bitmap: word 0x3010F048, mask 0x00000400.
+    ; MV sign-extends #0xF048 to 0xFFFFF048 (-0x0FB8), so high half is 0x3011:
+    ; 0x30110000 - 0x0FB8 = 0x3010F048.
+    MV W0, #0x3011
+    MV W1, #16
+    SHL W0, W0, W1
+    MV W1, #0xF048
+    ADD W0, W0, W1         ; W0 = 0x3010F048 = console bitmap word physical addr
+    ADD W0, W0, W9         ; W0 = 0xF010F048 = console bitmap word virtual addr
+    LOAD W2, W0
+    MV W1, #0x0400         ; bit 10 = frame 0x3012A % 32
+    OR W2, W2, W1
+    STORE W2, W0
+
+    ; Zero the six console header/counter words so both rings start empty.
+    ; MV sign-extends #0xA000 to 0xFFFFA000 (-0x6000), so high half is 0x3013:
+    ; 0x30130000 - 0x6000 = 0x3012A000.
+    MV W0, #0x3013
+    MV W1, #16
+    SHL W0, W0, W1
+    MV W1, #0xA000
+    ADD W0, W0, W1         ; W0 = 0x3012A000 = console frame physical addr
+    ADD W0, W0, W9         ; W0 = 0xF012A000 = console frame virtual addr
+    MV W1, #0
+    MV W2, #4
+    STORE W1, W0           ; CON_IN_HEAD (+0x000) = 0
+    ADD W3, W0, W2
+    STORE W1, W3           ; CON_IN_TAIL (+0x004) = 0
+    ADD W3, W3, W2
+    STORE W1, W3           ; CON_IN_FLAGS (+0x008) = 0
+    MV W3, #0x410
+    ADD W3, W0, W3
+    STORE W1, W3           ; CON_OUT_HEAD (+0x410) = 0
+    ADD W3, W3, W2
+    STORE W1, W3           ; CON_OUT_TAIL (+0x414) = 0
+    ADD W3, W3, W2
+    STORE W1, W3           ; CON_OUT_FLAGS (+0x418) = 0
+
     MV W0, #-1
     MV W1, #0x4010
     ADD W1, W1, W9        ; W1 = running_pid virtual addr

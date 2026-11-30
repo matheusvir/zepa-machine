@@ -511,6 +511,7 @@ Take caution when using these addresses: kernel virtual addresses are the physic
 - **pcb_vector**: 0x4024 (PCB `pid` at `0x4024 + pid * 0x300050`)
 - **kernel_page_table**: 0x30009024 (`0x100000` bytes; maps kernel page `0xC0000 + i` to frame `i` for `i` in `[0, 0x40000)`)
 - **bitmap**: 0x30109024 (frame `f` at word `0x30109024 + (f / 32) * 4`, bit `f % 32`)
+- **console_frame**: physical `[0x3012A000, 0x3012B000)`, virtual `0xF012A000` (4 KiB; frame `0x3012A`, bitmap word `0x3010F048` mask `0x00000400`; 1024-byte rings per `#48` §3.2)
 - **kernel stack**: physical `[0x3FFC0000, 0x3FFD0000)`, virtual `[0xFFFC0000, 0xFFFD0000)`, 64 KB
 
 ### Kernel stack
@@ -530,5 +531,7 @@ Each construction therefore uses a high half one larger than the address suggest
 |---|---|---|---|
 | `0x30009024` (KPTR) | `#0x3001` | `#0x9024` | `0x30010000 - 0x6FDC = 0x30009024` |
 | `0x30109024` (bitmap) | `#0x3011` | `#0x9024` | `0x30110000 - 0x6FDC = 0x30109024` |
+| `0x3010F048` (console bitmap word) | `#0x3011` | `#0xF048` | `0x30110000 - 0x0FB8 = 0x3010F048` |
+| `0x3012A000` (console frame) | `#0x3013` | `#0xA000` | `0x30130000 - 0x6000 = 0x3012A000` |
 
 Any other low half in `[0x8000, 0xFFFF]` needs the same `+1` on the high half.
