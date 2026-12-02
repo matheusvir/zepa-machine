@@ -79,13 +79,16 @@ func TestKernelImageValidate(t *testing.T) {
 		{name: "acked descriptor still valid", length: 128, request: validateImageID, mutate: func(m *Machine) {
 			putFullControl(m, ControlImageDescriptorOffset+DescriptorAckTokenOffset, 5) // ack = valid token
 		}},
+		{name: "memory_size 0 encodes 4 GiB", length: 128, request: validateImageID, mutate: func(m *Machine) {
+			putPhysWord(m, uint32(GlobalAddress(GlobalMemorySizeOffset)), 0)
+		}},
 		{name: "uncovered page unmapped", length: 128, request: validateImageID, mutate: func(m *Machine) { setWindowPTE(m, 1, 0) }},
 		// reference rejections: image-unavailable
-		{name: "zero ID", length: 128, request: 0, want: 2},
-		{name: "arbitrary ID", length: 128, request: 9, want: 2},
-		{name: "expired", length: 128, request: validateImageID, want: 2, mutate: func(m *Machine) { setFullDescriptorValid(m, 0) }},
-		{name: "host not ready", length: 128, request: validateImageID, want: 2, mutate: func(m *Machine) { setFullHostReady(m, 0) }},
-		{name: "kernel not ready", length: 128, request: validateImageID, want: 2, mutate: func(m *Machine) {
+		{name: "zero ID", length: 128, request: 0, want: 2, noWindowLoad: true},
+		{name: "arbitrary ID", length: 128, request: 9, want: 2, noWindowLoad: true},
+		{name: "expired", length: 128, request: validateImageID, want: 2, noWindowLoad: true, mutate: func(m *Machine) { setFullDescriptorValid(m, 0) }},
+		{name: "host not ready", length: 128, request: validateImageID, want: 2, noWindowLoad: true, mutate: func(m *Machine) { setFullHostReady(m, 0) }},
+		{name: "kernel not ready", length: 128, request: validateImageID, want: 2, noWindowLoad: true, mutate: func(m *Machine) {
 			putFullControl(m, ControlStatusOffset+StatusReadyOffset, 0)
 		}},
 		// content rejections: invalid-image
@@ -101,6 +104,9 @@ func TestKernelImageValidate(t *testing.T) {
 		// protocol and layout rejections: invalid-layout
 		{name: "version 2", length: 128, request: validateImageID, want: 5, noWindowLoad: true, mutate: func(m *Machine) {
 			putFullControl(m, ControlBootstrapOffset+BootstrapVersionOffset, 2)
+		}},
+		{name: "status version 2", length: 128, request: validateImageID, want: 5, noWindowLoad: true, mutate: func(m *Machine) {
+			putFullControl(m, ControlStatusOffset+StatusVersionOffset, 2)
 		}},
 		{name: "magic 0", length: 128, request: validateImageID, want: 5, noWindowLoad: true, mutate: func(m *Machine) {
 			putFullControl(m, ControlBootstrapOffset+BootstrapMagicOffset, 0)
