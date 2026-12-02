@@ -371,6 +371,132 @@ instructions), independently of the number of pages. Phase 2 stops at the last
 valid PTE, so it only reaches the middle of the table when a page lives there
 (about 3.4 million more in that worst case).
 
+## image_validate(image_id)
+**W9 = requested ImageID**
+**return address is on W8 (return with JMPR W8)**
+**return on W9: 0 accepted (W7 = payload length), 1 invalid-image, 2 image-unavailable, 5 invalid-layout**
+
+Read-only check, shared by init (F2-15/F2-19) and exec (F2-14/F2-18/F2-22),
+that an ImageID names the current, well-formed, fully mapped image in the
+protected window `[0x3FFE0000, 0x3FFF0000)`. Callers call it, and do not copy it, before reading
+image bytes or destroying any process state. The reasons are F2-01
+DiagnosticReason values.
+
+The exec trap delivers the ImageID in W8 (F2-01), but W8 carries this
+helper's continuation, so the caller first moves it to W9.
+
+Execution preconditions: kernel mode, MMU enabled, interrupts disabled,
+SP pointing to a mapped kernel stack with at least 20 free bytes below it, and
+no concurrent writer to the control map or the KPTR.
+
+Preserved: W0-W4, W8, K0, K1, UPTR, KPTR, SP, ECR, ESA, ESR, EPC, EFA and the
+SR bits other than the comparison flags. Clobbered: W5, W6, W7, W9 and the
+comparison flags. W7 holds the payload length only on acceptance.
+
+Stack: the prologue pushes W0-W4 (20 bytes, descending). Every return pops the
+same 20 bytes. These pushes are the only stores the helper makes. It never writes the
+descriptor (Valid or tokens), the bootstrap, the status record, any mailbox
+slot or the window, so validating any number of times leaves a valid image
+valid and unchanged.
+
+The checks run in this order; the first failure returns. Each check reads
+only words that earlier checks made safe to read. `control` is the control
+map at kernel virtual `0xFFFD0000`.
+```
+// 1. backing reaches the layout end
+if memory_size != 0 (0 means 4GB) and memory_size < 0x40000000:  return 5
+// 2. protocol
+if control.bootstrap.magic != 0x46324331:                         return 5
+if control.bootstrap.version != 1:                                return 5
+// 3. host ready (published by the host, F2-16)
+if control.bootstrap.ready != 1:                                  return 2
+// 4. kernel status protocol
+if control.status.version != 1:                                   return 5
+// 5. kernel ready (published at the end of setup)
+if control.status.ready != 1:                                     return 2
+// 6-8. reference
+if image_id == 0:                                                 return 2
+if control.descriptor.valid != 1:          // tokens are ignored  return 2
+if control.descriptor.image_id != image_id:                       return 2
+// 9-10. content
+if control.descriptor.base != 0x3FFE0000:                         return 1
+length = control.descriptor.length
+if length == 0 or length % 4 != 0 or length > 65532:              return 1
+// 11. source mappings, read from KPTR words only
+pages = (4 + length + 0xFFF) >> 12          // 1..16
+for i in 0 .. pages-1:
+  pte = kernel_page_table[0x3FFE0 + i]       // read at KPTR + 0xC0000000
+  if pte & 0x1FFFFF != valid_bit | (0x3FFE0 + i):                 return 5
+// 12. the window is read only now
+if window[0] (little-endian length prefix) != length:            return 1
+W7 = length
+return 0
+```
+The protocol words (checks 1, 2 and 4) come before readiness (checks 3 and 5) and the reference checks. Readiness only means
+something under a known protocol, so a broken protocol reports invalid-layout
+rather than "not ready". Check 11 is what stops a missing mapping from turning
+into a page fault inside the calling handler: the kernel has no nested
+exception handling, so the window is never loaded until every page the image
+covers is known to map to its own frame. Pages past the image are not checked.
+The validator ignores the descriptor tokens on purpose: in F2-01, a descriptor ack
+only confirms that the metadata was consumed, and readers require Valid = 1 either way.
+
+Until F2-16 publishes the host bootstrap, a production boot leaves host-ready
+at 0, so every validation returns 2.
+
+Cost: 336 instructions in the worst case (a 65532-byte image, 16 mapping
+iterations), measured by `TestKernelImageValidate`.
+
+## event_publish(kind, pid, image_id, reason, request_id)
+**W7 = event slot kernel virtual address (must be 0xFFFD0180)**
+**W5 = kind: 1 init-created, 2 init-failed, 3 exec-started, 4 exec-succeeded, 5 exec-failed**
+**W0 = PID, W1 = ImageID, W2 = reason, W3 = RequestID**
+**return address is on W8 (return with JMPR W8)**
+**return on W9: 0 published (W6 = new valid token), 5 invalid input or token exhaustion, 6 slot busy**
+
+Publishes one lifecycle event into the F2-01 event slot (control `+0x180`)
+as a complete record. The designated reader consumes it from RAM, so the
+diagnostics never depend on W9 or on Go-side state.
+
+Execution preconditions: kernel mode, MMU enabled, interrupts disabled, and
+no concurrent writer to the event slot. The helper uses no stack.
+
+Preserved: W0-W4, W8, K0, K1, UPTR, KPTR, SP, ECR, ESA, ESR, EPC, EFA and the
+SR bits other than the comparison flags. W0-W3 are inputs that are only read,
+so the caller keeps them after the call. Clobbered: W5, W6, W7, W9 and the
+comparison flags. W6 holds the token only on success.
+```
+if slot != 0xFFFD0180 or kind < 1 or kind > 5:   return 5
+if slot.valid != slot.ack:                        return 6   // unconsumed event
+next = slot.valid + 1
+if next == 0:                                     return 5   // no wraparound reuse
+slot.kind = kind
+slot.reason = reason
+slot.pid = pid
+slot.image_id = image_id
+slot.request_id = request_id
+slot.reserved = 0
+slot.valid = next                                // the publication: last store
+W6 = next
+return 0
+```
+Every check comes before the first store, so results 5 and 6 leave the slot
+unchanged. Until the final store, valid still equals ack, and the reader
+does not consume a slot in that state. The host captures events only between
+instructions, so it sees either the old state or the complete new record. The
+ack word (`+0x18`) belongs to the reader and is never written. Apart from the
+slot, the helper stores nothing.
+
+Result 6 is a helper result, not a DiagnosticReason. The publisher never
+waits for the reader, because a handler must not spin, and it never overwrites an
+unconsumed event. A caller that gets 6 must keep its one bounded pending
+event itself and stop admitting new operations until the reader acknowledges
+the slot (F2-01, `MaxPendingEvents = 1`). For example, in the exec-started then
+exec-failed sequence, exec-failed is the pending event.
+
+Cost: 45 instructions on success, 24 on a busy slot, measured by
+`TestKernelEventPublish`.
+
 ## schedule()
 ```
 clock_interrupt_count = 0

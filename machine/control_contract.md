@@ -323,11 +323,34 @@ the helper returns with `JMPR W8`. Nested calls must save and restore W8.
 | Helper | Inputs | Result in W9 |
 |---|---|---|
 | page release | W7 = PCB kernel virtual address; W6 = page-table virtual address | 0 success, 3 insufficient frames, or 5 invalid layout |
-| event validation/publication | W7 = event-slot kernel virtual address; W6 = PublicationToken; W5 = event kind | 0 success or 5 invalid layout |
+| image validation (`image_validate`) | W9 = requested ImageID | 0 accepted with W7 = payload length; 1 invalid-image, 2 image-unavailable or 5 invalid-layout |
+| event publication (`event_publish`) | W7 = event-slot kernel virtual address (`0xFFFD0180`); W5 = event kind; W0 = PID; W1 = ImageID; W2 = reason; W3 = RequestID | 0 published with W6 = new valid token; 5 invalid slot, kind or token exhaustion; 6 slot busy |
 
-Both preserve W8, W0–W4, UPTR, KPTR, SP, and PCB parent/child/previous
-sibling/next sibling fields. Both may clobber W5–W7, W9, and status flags.
-Helpers validate pointers before stores and synchronize publication. These
+All of these preserve W8, W0–W4, UPTR, KPTR, SP, and PCB parent/child/previous
+sibling/next sibling fields. All may clobber W5–W7, W9, and status flags.
+Helpers validate pointers before stores and synchronize publication.
+
+F2-10 implemented the validation and publication helpers in
+`sackOS/kernel.asm`. `sackOS/abstract_implementation.md` documents them. They refine the earlier
+single event row as follows:
+
+- Validation is a separate, read-only helper. Its W9 results are
+  DiagnosticReason values: reference problems (zero, mismatched or expired
+  ImageID, host or kernel not ready) return 2, image content problems
+  (base, length, alignment, capacity, length prefix) return 1, and protocol
+  or layout problems (backing, magic, version, an unmapped or misdirected
+  window page) return 5. Window mappings are checked in the KPTR before the
+  window is read.
+- The publisher allocates the token itself as the slot's valid token plus
+  one, so callers keep no counter. It takes the record fields in W0–W3,
+  which it only reads, and stores the valid token last. It never stores the
+  ack word.
+- Result 6 (slot busy) is a helper result, not a DiagnosticReason. The
+  publisher writes nothing and does not wait. The caller must handle it:
+  keep its one bounded pending event and stop admission until the reader
+  acknowledges the slot.
+
+These
 register conventions do not add syscall or argv semantics. The scoped exec
 boundary remains `SYSCALL #5` with ImageID in W8; the existing syscall
 instruction places its immediate in W9. Front 1's contract remains the
