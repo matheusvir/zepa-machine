@@ -129,14 +129,18 @@ func (p layoutProbe) observe(m *Machine, inst Instruction) uint32 {
 //	kernelRelocations: globals 0x4000..0x4020, PCB base 0x4024 and stride
 //	0x300050, KPTR 0x30009024, bitmap 0x30109024 with its 2^15-byte population
 //	span, stack top 0xFFFD0000, control region 0x3FFD0000 and status
-//	0x3FFD0100, and the map_page/page_release bitmap patches.
+//	0x3FFD0100, the map_page/page_release bitmap patches, and the F2-10
+//	image_validate/event_publish constructions (memory_size global, layout
+//	end 0x40000000, control map 0xFFFD0000, image window 0x3FFE0000 /
+//	0xFFFE0000 and its KPTR offset and first PTE, event slot 0xFFFD0180).
 //	kernelNonRelocations: kernel boundary 0xC0000000, KPTR reservation
 //	0x100000 bytes, page-table reservation 0x300000 bytes / 0xC0000 entries,
-//	PCB page-table offset 80, PCB vector cap 256, and map_page's first kernel
-//	frame 0xC0000 (pinned by runMapPage exhaustion).
+//	PCB page-table offset 80, PCB vector cap 256, image payload capacity
+//	65,532 bytes, and map_page's first kernel frame 0xC0000 (pinned by
+//	runMapPage exhaustion).
 //
 // Intentionally omitted because kernel.asm has no literal or construction:
-// image window 0x3FFE0000 and transfer buffer 0x3FFF0000 (host-owned),
+// transfer buffer 0x3FFF0000 (host-owned),
 // kernel-stack reservation start 0x3FFC0000 (only its top is constructed),
 // page_release's 0x18000 block count (derived), executable bootstrap payload
 // 0x200 (host/F2-16), and duplicated 3 MiB/PCB-size arithmetic in fork, fault,
@@ -188,6 +192,19 @@ var kernelRelocations = []layoutProbe{
 	// constructions never change.
 	{name: "bitmap.base.map_page", anchor: relocationAnchor{"map_page", 4}, start: 0, want: 0x30109024, kind: probeRegister, register: w0, patch: &bitmapPatch{high: 0, low: 3, virtual: 8, result: w0, boundary: k0}},
 	{name: "bitmap.base.page_release", anchor: relocationAnchor{"page_release", 59}, start: 55, want: 0x30109024, kind: probeRegister, register: w4, patch: &bitmapPatch{high: 55, low: 58, virtual: 60, result: w4, boundary: w5}},
+
+	// F2-10 image_validate: memory_size global, physical layout end, control
+	// map, descriptor base check, KPTR word offset and expected PTE of the
+	// first window page, and the window prefix address. Verify-only.
+	{name: "global.memory_size.image_validate", anchor: relocationAnchor{"image_validate", 16}, want: 0x400C, kind: probeImmediate},
+	{name: "layout.end.image_validate", anchor: relocationAnchor{"image_validate", 24}, start: 22, want: 0x40000000, kind: probeRegister, register: w3},
+	{name: "control.virtual.image_validate", anchor: relocationAnchor{"image_validate", 29}, start: 27, want: 0xFFFD0000, kind: probeRegister, register: w0},
+	{name: "window.physical.image_validate", anchor: relocationAnchor{"image_validate", 88}, start: 86, want: 0x3FFE0000, kind: probeRegister, register: w3},
+	{name: "window.pte_offset.image_validate", anchor: relocationAnchor{"image_validate", 121}, start: 119, want: 0xFFF80, kind: probeRegister, register: w4},
+	{name: "window.first_pte.image_validate", anchor: relocationAnchor{"image_validate", 129}, start: 123, want: 0x13FFE0, kind: probeRegister, register: w4},
+	{name: "window.virtual.image_validate", anchor: relocationAnchor{"image_validate", 148}, start: 146, want: 0xFFFE0000, kind: probeRegister, register: w2},
+	// F2-10 event_publish: the one legal event slot address. Verify-only.
+	{name: "event.slot.event_publish", anchor: relocationAnchor{"event_publish", 4}, start: 0, want: 0xFFFD0180, kind: probeRegister, register: w9},
 }
 
 // kernelNonRelocations are values that must survive a layout move unchanged.
@@ -201,6 +218,7 @@ var kernelNonRelocations = []layoutProbe{
 	{name: "page_table.entries", anchor: relocationAnchor{"fork_copy_regs_done", 28}, start: 26, want: 786432, kind: probeRegister, register: w3},
 	{name: "pcb.page_table_offset", anchor: relocationAnchor{"setup", 2}, want: 80, kind: probeImmediate},
 	{name: "pcb.count", anchor: relocationAnchor{"page_release", 41}, want: 256, kind: probeImmediate},
+	{name: "image.capacity", anchor: relocationAnchor{"image_validate", 108}, start: 104, want: MaxImagePayloadBytes, kind: probeRegister, register: w3},
 }
 
 func (f *kernelFixture) snapshotRegisters() map[Register]uint32 {

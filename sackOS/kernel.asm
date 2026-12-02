@@ -2907,3 +2907,311 @@ page_release_one:
   LOAD W6, W6
   STORE W3, W6            ; persist pages_used - 1
   JMPR K1
+
+
+; ---------------------------------------------------------------------------
+; F2-10 image and event helpers. Callers: init (F2-15/F2-19) and exec
+; (F2-14/F2-18/F2-22). Both follow the page_release linkage: W8 = kernel
+; continuation, return with JMPR W8, result in W9. Callers run in kernel mode
+; with the MMU on, interrupts off and SP on the kernel stack.
+; ---------------------------------------------------------------------------
+
+; image_validate(image_id): read-only check that image_id names the current,
+; well-formed, fully mapped image in the protected window.
+; In:  W9 = requested ImageID, W8 = continuation.
+; Out: W9 = 0 accepted (W7 = payload length), 1 invalid-image,
+;      2 image-unavailable or 5 invalid-layout (DiagnosticReason values).
+; Preserves W0-W4, W8, K0, K1, UPTR, KPTR and SP; clobbers W5-W7, W9 and
+; the comparison flags. Uses 5 words below SP. Stores nothing else.
+; Each check reads only words that earlier checks made safe to read: the
+; window is read last, after every page it covers is known to be mapped.
+image_validate:
+  MV W5, #4
+  SUB SP, SP, W5
+  STORE W0, SP
+  SUB SP, SP, W5
+  STORE W1, SP
+  SUB SP, SP, W5
+  STORE W2, SP
+  SUB SP, SP, W5
+  STORE W3, SP
+  SUB SP, SP, W5
+  STORE W4, SP
+
+  MV W2, #0
+  ADD W1, W9, W2          ; W1 = requested ImageID
+
+  ; 1. physical backing must reach the 1 GiB layout end (memory_size 0 = 4 GiB)
+  MV W2, #0xC000
+  MV W3, #16
+  SHL W2, W2, W3          ; W2 = kernel boundary 0xC0000000
+  MV W3, #0x400C          ; #0x400C memory_size
+  ADD W2, W2, W3
+  LOAD W2, W2             ; W2 = memory_size
+  MV W3, #0
+  CMP W2, W3
+  BEQ image_validate_backing_ok
+  MV W3, #0x4000
+  MV W4, #16
+  SHL W3, W3, W4          ; W3 = 0x40000000 = physical layout end
+  CMP W2, W3
+  BLT image_validate_layout
+  image_validate_backing_ok:
+
+  ; MV sign-extends #0xFFFD to 0xFFFFFFFD; shifting left by 16 drops the
+  ; extension, so W0 = 0xFFFD0000 = control map virtual (physical 0x3FFD0000).
+  MV W0, #0xFFFD
+  MV W3, #16
+  SHL W0, W0, W3          ; W0 = control map base
+
+  ; 2. bootstrap magic 0x46324331 at +0x00 and version 1 at +0x04
+  LOAD W2, W0
+  MV W3, #0x4632
+  MV W4, #16
+  SHL W3, W3, W4
+  MV W4, #0x4331
+  ADD W3, W3, W4          ; W3 = 0x46324331
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_layout
+  MV W3, #0x04
+  ADD W2, W0, W3
+  LOAD W2, W2             ; W2 = bootstrap.version
+  MV W3, #1
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_layout
+
+  ; 3. host bootstrap-ready at +0x0C
+  MV W3, #0x0C
+  ADD W2, W0, W3
+  LOAD W2, W2
+  MV W3, #1
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_unavailable
+
+  ; 4. kernel status version 1 at +0x100
+  MV W3, #0x100
+  ADD W2, W0, W3
+  LOAD W2, W2
+  MV W3, #1
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_layout
+
+  ; 5. kernel status ready at +0x108
+  MV W3, #0x108
+  ADD W2, W0, W3
+  LOAD W2, W2
+  MV W3, #1
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_unavailable
+
+  ; 6. the requested ImageID is nonzero
+  MV W3, #0
+  CMP W1, W3
+  BEQ image_validate_unavailable
+
+  ; 7. descriptor lifecycle Valid at +0x138 (tokens are ignored on purpose)
+  MV W3, #0x138
+  ADD W2, W0, W3
+  LOAD W2, W2
+  MV W3, #1
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_unavailable
+
+  ; 8. descriptor ImageID at +0x120 equals the requested one
+  MV W3, #0x120
+  ADD W2, W0, W3
+  LOAD W2, W2
+  CMP W2, W1
+  BEQ #2
+  JUMP image_validate_unavailable
+
+  ; 9. descriptor physical base at +0x128 is the fixed window 0x3FFE0000
+  MV W3, #0x128
+  ADD W2, W0, W3
+  LOAD W2, W2
+  MV W3, #0x3FFE
+  MV W4, #16
+  SHL W3, W3, W4          ; W3 = 0x3FFE0000
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_invalid
+
+  ; 10. payload length at +0x124: nonzero, multiple of 4, at most 65532
+  MV W3, #0x124
+  ADD W2, W0, W3
+  LOAD W7, W2             ; W7 = payload length
+  MV W3, #0
+  CMP W7, W3
+  BEQ image_validate_invalid
+  MV W3, #3
+  AND W2, W7, W3
+  MV W3, #0
+  CMP W2, W3
+  BEQ #2
+  JUMP image_validate_invalid
+  MV W3, #1
+  MV W4, #16
+  SHL W3, W3, W4
+  MV W4, #4
+  SUB W3, W3, W4          ; W3 = 0xFFFC = 65532
+  CMP W7, W3
+  BGT image_validate_invalid
+
+  ; 11. every window page covered by prefix + payload maps to its own frame.
+  ; W2 = pages = (4 + length + 0xFFF) >> 12, 1..16 after check 10.
+  MV W3, #0x1003
+  ADD W2, W7, W3
+  MV W3, #-12
+  SHL W2, W2, W3
+  ; W3 = KPTR word of the first window page, read through the kernel window:
+  ; KPTR + 0xC0000000 + 0x3FFE0 * 4.
+  MV W3, #0xC000
+  MV W4, #16
+  SHL W3, W3, W4
+  ADD W3, KPTR, W3
+  MV W4, #0x3FFE
+  MV W5, #6
+  SHL W4, W4, W5          ; W4 = 0xFFF80 = 0x3FFE0 * 4
+  ADD W3, W3, W4
+  ; W4 = expected PTE bits: valid bit 20 | frame 0x3FFE0 (+1 per page)
+  MV W4, #0x3FFE
+  MV W5, #4
+  SHL W4, W4, W5          ; W4 = 0x3FFE0
+  MV W6, #0x10
+  MV W5, #16
+  SHL W6, W6, W5          ; W6 = 0x100000 = valid bit
+  OR W4, W4, W6
+  ADD W5, W6, W6
+  MV W9, #1
+  SUB W5, W5, W9          ; W5 = 0x1FFFFF = valid bit and frame field
+  image_validate_map_loop:
+    LOAD W6, W3           ; KPTR word only; the window itself is not touched
+    AND W6, W6, W5
+    CMP W6, W4
+    BEQ #2
+    JUMP image_validate_layout
+    MV W9, #4
+    ADD W3, W3, W9        ; next KPTR word
+    MV W9, #1
+    ADD W4, W4, W9        ; next expected frame
+    SUB W2, W2, W9
+    MV W9, #0
+    CMP W2, W9
+    BGT image_validate_map_loop
+
+  ; 12. the window length prefix equals the descriptor length.
+  ; MV sign-extends #0xFFFE; the shift drops it: W2 = 0xFFFE0000.
+  MV W2, #0xFFFE
+  MV W3, #16
+  SHL W2, W2, W3          ; W2 = image window virtual (physical 0x3FFE0000)
+  LOAD W2, W2             ; W2 = length prefix
+  CMP W2, W7
+  BEQ #2
+  JUMP image_validate_invalid
+
+  MV W9, #0               ; accepted; W7 = payload length
+  JUMP image_validate_return
+
+  image_validate_layout:
+    MV W9, #5
+    JUMP image_validate_return
+  image_validate_unavailable:
+    MV W9, #2
+    JUMP image_validate_return
+  image_validate_invalid:
+    MV W9, #1
+
+  image_validate_return:
+    MV W5, #4
+    LOAD W4, SP
+    ADD SP, SP, W5
+    LOAD W3, SP
+    ADD SP, SP, W5
+    LOAD W2, SP
+    ADD SP, SP, W5
+    LOAD W1, SP
+    ADD SP, SP, W5
+    LOAD W0, SP
+    ADD SP, SP, W5
+    JMPR W8               ; return to the caller's continuation
+
+
+; event_publish(kind, pid, image_id, reason, request_id): publish one
+; lifecycle event into the F2-01 event slot (control +0x180).
+; In:  W7 = event slot virtual address (must be 0xFFFD0180), W5 = kind
+;      (1 init-created, 2 init-failed, 3 exec-started, 4 exec-succeeded,
+;      5 exec-failed), W0 = PID, W1 = ImageID, W2 = reason, W3 = RequestID,
+;      W8 = continuation.
+; Out: W9 = 0 published (W6 = new valid token), 5 invalid slot, kind or token
+;      exhaustion, 6 slot busy (an unacknowledged event is still there).
+; Every check precedes the first store, so 5 and 6 leave the slot unchanged.
+; The valid token is the last store: until then valid == ack and the reader
+; does not consume the slot. The ack word (+0x18) belongs to the reader and
+; is never written. Preserves W0-W4, W8, K0, K1, UPTR, KPTR and SP; clobbers
+; W5-W7, W9 and the comparison flags. Uses no stack.
+event_publish:
+  ; MV sign-extends #0xFFFD; the shift drops it: W9 = 0xFFFD0180.
+  MV W9, #0xFFFD
+  MV W6, #16
+  SHL W9, W9, W6
+  MV W6, #0x180
+  ADD W9, W9, W6          ; W9 = event slot virtual (physical 0x3FFD0180)
+  CMP W7, W9
+  BEQ #2
+  JUMP event_publish_invalid
+
+  MV W9, #1
+  CMP W5, W9
+  BLT event_publish_invalid   ; kind 0
+  MV W9, #5
+  CMP W5, W9
+  BGT event_publish_invalid   ; kind above exec-failed
+
+  MV W9, #0x14
+  ADD W9, W7, W9
+  LOAD W6, W9             ; W6 = current valid token
+  MV W9, #0x18
+  ADD W9, W7, W9
+  LOAD W9, W9             ; W9 = ack token
+  CMP W6, W9
+  BEQ #2
+  JUMP event_publish_busy     ; never overwrite an unconsumed event
+
+  MV W9, #1
+  ADD W6, W6, W9          ; W6 = next token
+  MV W9, #0
+  CMP W6, W9
+  BEQ event_publish_invalid   ; wraparound would reuse the "never published" 0
+
+  STORE W5, W7            ; +0x00 kind
+  MV W9, #4
+  ADD W5, W7, W9
+  STORE W2, W5            ; +0x04 reason
+  ADD W5, W5, W9
+  STORE W0, W5            ; +0x08 PID
+  ADD W5, W5, W9
+  STORE W1, W5            ; +0x0C ImageID
+  ADD W5, W5, W9
+  STORE W3, W5            ; +0x10 RequestID
+  MV W9, #0x1C
+  ADD W5, W7, W9
+  MV W9, #0
+  STORE W9, W5            ; +0x1C reserved zero
+  MV W9, #0x14
+  ADD W5, W7, W9
+  STORE W6, W5            ; +0x14 valid token: the publication, last store
+  MV W9, #0
+  JMPR W8
+
+  event_publish_invalid:
+    MV W9, #5
+    JMPR W8
+  event_publish_busy:
+    MV W9, #6
+    JMPR W8

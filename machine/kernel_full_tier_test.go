@@ -18,6 +18,13 @@ import (
 // the normal go test path (no build tag, skip, or short-mode gate).
 func newFullTier(t *testing.T) *Machine {
 	t.Helper()
+	return newFullTierRun(t).m
+}
+
+// newFullTierRun is newFullTier that also returns the setup run, so a caller
+// can keep stepping the real kernel with the same stepper and labels.
+func newFullTierRun(t *testing.T) *asmSetupRun {
+	t.Helper()
 	r := newASMSetupRun(t)
 	r.runSetup()
 	if got := r.m.registers[kptr]; got != 0x30009024 {
@@ -29,7 +36,7 @@ func newFullTier(t *testing.T) *Machine {
 	if got := physWord(r.m, asmBitmap); got != ^uint32(0) {
 		t.Fatalf("full-tier bitmap word = %#x, want populated", got)
 	}
-	return r.m
+	return r
 }
 
 func putFullControl(m *Machine, offset, value uint32) {
