@@ -114,7 +114,11 @@ kill(pid)
 
 ## syscall_int()
 ```
-Jumps to specific handler based on W9
+Jumps to specific handler based on W9:
+  0 fork, 1 wait, 2 exit, 3 getPID, 4 rele, 5 exec
+any other ID:
+  pcb_v[running_pid].w9 = -1
+  schedule()
 ```
 
 ## fault_int()
@@ -237,6 +241,188 @@ schedule()
 ```
 schedule()
 ```
+
+## exec(image_id) - ID 5
+**image_id is the caller's saved W8 (pcb_v[running_pid] + 52)**
+
+Replaces the calling process's program with the loaded image named by
+`image_id`; the process keeps its PID, PCB, family links and flags. F2-14
+implements the preparation phase below. It ends at one of two labeled
+continuations: `exec_pages_prepared`, where F2-18 copies the image and resumes
+the process, and `exec_fail`, where F2-22 publishes `exec-failed` and
+terminates the caller.
+
+The ImageID comes from the PCB, not from the live W8: `exception_supervisor`
+saves W0-W9 into the PCB and then uses W8 as scratch. W9 still holds the ID
+when `syscall_int` dispatches.
+
+The handler runs in exception context: kernel mode, MMU on, interrupts off.
+It never calls `kill` or `schedule` and never returns to user mode in this
+phase.
+
+### Frame
+The handler loads SP from `kernel_stack_pointer` (the caller's SP is already
+saved in its PCB) and reserves 8 words. SP stays at that frame base,
+`0xFFFCFFE0`, for the rest of the handler: every helper restores SP and
+`map_page` uses no stack. Every field is at a fixed offset, and the handler
+reloads what it needs after each helper call, because `map_page` clobbers
+W0-W7, K0 and K1.
+
+| Offset | Field | Written |
+|---|---|---|
+| `+0x00` | PID (`running_pid`) | entry |
+| `+0x04` | ImageID (saved W8) | entry |
+| `+0x08` | PCB kernel virtual address | entry |
+| `+0x0C` | payload length, 0 before acceptance | after validation |
+| `+0x10` | pages needed, `(length + 0xFFF) >> 12` (1-16), 0 before acceptance | after validation |
+| `+0x14` | pages prepared, also the next page ID | entry (0), after each prepared page |
+| `+0x18` | stage, 0 while running | at a failure |
+| `+0x1C` | reason or publisher result | at a failure |
+
+`image_validate` (20 bytes) and `page_release` (48 bytes) push below the
+frame, well inside the 64 KiB stack reservation.
+
+### Steps
+```
+// 1. entry
+pid = running_pid
+pcb = &pcb_v[pid]
+SP = kernel_stack_pointer - 32
+frame = {pid, pcb.w8, pcb, 0, 0, 0, 0, 0}
+
+// 2. validate before any destructive effect
+x = image_validate(frame.image_id)            // W7 = length on acceptance
+if x != 0: fail(stage 1, reason x)            // 1, 2 or 5
+frame.length = length
+frame.needed = (length + 0xFFF) >> 12
+
+// 3. publish the start before anything is destroyed
+x = event_publish(slot 0xFFFD0180, kind 3 exec-started,
+                  pid, image_id, reason 0, request_id 0)
+if x != 0: fail(stage 2, reason x)            // 5 or 6
+
+// 4. work on the caller's own table
+UPTR = physical(&pcb.page_table)              // pcb - 0xC0000000 + 80
+
+// 5. release the old image, without kill or schedule
+x = page_release(pcb, &pcb.page_table)
+if x != 0: fail(stage 3, reason 5)
+
+// 6. allocate and zero the new pages, one at a time, from virtual page 0
+while frame.prepared < frame.needed:
+  page = frame.prepared
+  x = map_page(page)                          // checked before anything else
+  if x != 0: fail(stage 4, reason 3)          // no frame: earlier pages stay mapped
+  K0 = 0xC0000000                             // map_page clobbers W0-W7, K0, K1
+  for va in [page * 4096, page * 4096 + 4096) step 16:
+    user[va], user[va+4], user[va+8], user[va+12] = 0   // through UPTR
+  frame.prepared = page + 1
+
+// 7. checkpoint
+W0, W1, W2, W3, W4 = pid, image_id, length, frame.prepared, pcb
+jump exec_pages_prepared
+```
+Step 4 sets UPTR unconditionally, although `schedule` normally left the
+caller's table there. `page_release` does not use UPTR, but `map_page` writes
+the PTE and `pages_used` (`UPTR - 4`) through it, and step 6 zeroes the new
+pages through their user virtual addresses, which the MMU also translates
+through UPTR. Setting it explicitly keeps one rule: no page write ever happens
+under a UPTR the handler did not choose.
+
+Step 5 is the only destructive step that can fail without touching memory:
+`page_release`'s read-only preflight rejects inconsistent accounting before
+its first write, so a stage 3 failure leaves PTEs, bitmap bits and
+`pages_used` as they were. The caller's PID, family links, flags and saved
+context are never written: `page_release` only clears PTEs and bitmap bits and
+decrements `pages_used`.
+
+Step 6 zeroes each page right after `map_page` returns it, before the next
+allocation. A frame shortage then leaves only clean pages mapped, and their
+accounting is consistent (valid PTE, bitmap bit set, counted in `pages_used`),
+so F2-22's cleanup through `page_release` passes the preflight. Zeroing goes
+through the page's user virtual address: the kernel identity-maps only the
+first GiB, and every user frame is at or above `0x40000`, so the caller's UPTR
+is the only mapping that reaches it.
+
+The phase never reads the image payload (the validator reads only the window's
+length prefix), never writes image bytes, never resets the saved context and
+never publishes `exec-succeeded` or `exec-failed`.
+
+RequestID 0 means "none": the request/result slots and the RequestID
+allocator shared by trap and host requests belong to F2-13, which replaces the
+value at this call site.
+
+`fail(stage, reason)` is `exec_fail_store`: it stores stage and reason in the
+frame, sets K0 = `0xC0000000`, loads the `exec_fail` registers from the frame
+and jumps to `exec_fail`.
+
+### Failure stages
+| Stage | Meaning | Reason (W2) | Caller memory |
+|---|---|---|---|
+| 1 validation | `image_validate` rejected the ImageID | the validator's 1, 2 or 5 | unchanged |
+| 2 start-publication | `event_publish` refused `exec-started` | the publisher's 5 or 6 (not a DiagnosticReason) | unchanged |
+| 3 release | `page_release` returned 5 | 5 (invalid-layout) | unchanged (preflight) |
+| 4 allocation | `map_page` returned 1 | 3 (no-frames) | old pages released; W4 new pages mapped, zeroed and counted |
+
+Stage 0 is never reported, so a zeroed frame word is never mistaken for a
+failure. Stage 2 keeps the raw publisher result, so that F2-22 can tell a busy
+slot (6) from invalid input (5) when it decides how to keep its one pending
+event.
+
+### `exec_pages_prepared` contract
+| Register | Value |
+|---|---|
+| W0 | PID |
+| W1 | ImageID |
+| W2 | payload length |
+| W3 | pages prepared (equals pages needed) |
+| W4 | PCB kernel virtual address |
+
+In addition SP = frame base, UPTR = the caller's table, K0 = `0xC0000000`
+and interrupts are off. Virtual pages 0 to W3 - 1 are mapped, zeroed and
+counted; every other PTE of the caller is invalid. The event slot holds
+`exec-started`, and the caller's saved registers, PC, SP and SR are still the
+ones saved at the trap. The frame holds the same values.
+
+Until F2-18 replaces it, `exec_pages_prepared` is a labeled self-jump.
+
+### `exec_fail` contract
+| Register | Value |
+|---|---|
+| W0 | PID |
+| W1 | ImageID |
+| W2 | reason or publisher result |
+| W3 | stage |
+| W4 | pages prepared |
+
+In addition SP = frame base, K0 = `0xC0000000` and interrupts are off. UPTR
+is the caller's table from stage 3 on and unchanged from the trap before
+that. `exec-started` was published for stages 3 and 4, not for 1 and 2. The
+frame holds the same values.
+
+Until F2-22 replaces it, `exec_fail` is a labeled self-jump, like
+`kill_cleanup_panic`. Until F2-16 publishes the host bootstrap, a production
+boot leaves the bootstrap magic at 0, so validation stops at check 2 and a
+production `SYSCALL #5` halts the kernel at `exec_fail` with stage 1, reason 5
+(invalid-layout). Interrupts stay off there, so TUI `kill` and `input`
+requests stay pending.
+
+### Cost
+Measured by `TestKernelExecPreparation` and `TestKernelExecRelease` on the
+1 GiB + 8 pages full tier, from the user `SYSCALL` to the continuation:
+
+| Path | Instructions |
+|---|---|
+| validation or start-publication failure | 231-370 |
+| release failure (stage 3) | 3,146,386 |
+| 1-page image to `exec_pages_prepared` | 3,247,556 |
+| 2-page image to `exec_pages_prepared` | 3,348,527 |
+| shortage after 1 page (stage 4) | 3,345,940 |
+
+`page_release`'s read-only pass over the whole table costs about 3.1 million
+instructions. Each `map_page` costs about 98,000 more, because its bitmap scan
+starts at frame 0 and walks the 0x40000 reserved frames; zeroing a page costs
+about 2,600.
 
 # Helper functions
 
@@ -441,8 +627,9 @@ covers is known to map to its own frame. Pages past the image are not checked.
 The validator ignores the descriptor tokens on purpose: in F2-01, a descriptor ack
 only confirms that the metadata was consumed, and readers require Valid = 1 either way.
 
-Until F2-16 publishes the host bootstrap, a production boot leaves host-ready
-at 0, so every validation returns 2.
+Until F2-16 publishes the host bootstrap, a production boot leaves the whole
+bootstrap at 0, magic included, so every validation stops at check 2 and
+returns 5.
 
 Cost: 336 instructions in the worst case (a 65532-byte image, 16 mapping
 iterations), measured by `TestKernelImageValidate`.
