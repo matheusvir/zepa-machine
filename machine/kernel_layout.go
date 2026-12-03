@@ -67,6 +67,26 @@ const (
 	PCBFlagsOffset           uint32 = 72
 	PCBPagesUsedOffset       uint32 = 76
 	PCBPageTableOffset       uint32 = 80
+
+	ConsoleFramePhys PhysicalAddress = 0x3012A000
+	ConsoleFrameEnd  PhysicalAddress = 0x3012B000
+	ConsoleFrameSize uint32          = 0x1000
+	ConsoleKernelVA  VirtualAddress  = 0xF012A000
+
+	ConsoleFrameIndex     uint32          = uint32(ConsoleFramePhys) >> 12
+	ConsoleBitmapWordPhys PhysicalAddress = BitmapStart + PhysicalAddress((ConsoleFrameIndex/32)*4)
+	ConsoleBitmapBitMask  uint32          = 1 << (ConsoleFrameIndex % 32)
+	ConsoleRingBytes      uint32          = 1024
+	ConsoleRingIndexMask  uint32          = ConsoleRingBytes - 1
+
+	CON_IN_HEAD   uint32 = 0x000
+	CON_IN_TAIL   uint32 = 0x004
+	CON_IN_FLAGS  uint32 = 0x008
+	CON_IN_BUF    uint32 = 0x010
+	CON_OUT_HEAD  uint32 = 0x410
+	CON_OUT_TAIL  uint32 = 0x414
+	CON_OUT_FLAGS uint32 = 0x418
+	CON_OUT_BUF   uint32 = 0x420
 )
 
 // GlobalAddress returns a physical address for one of the nine global words.
