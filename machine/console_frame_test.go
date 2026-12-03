@@ -38,9 +38,11 @@ var consoleHeaderOffsets = []struct {
 	{"CON_IN_HEAD", CON_IN_HEAD},
 	{"CON_IN_TAIL", CON_IN_TAIL},
 	{"CON_IN_FLAGS", CON_IN_FLAGS},
+	{"CON_IN_RESERVED", 0x00C},
 	{"CON_OUT_HEAD", CON_OUT_HEAD},
 	{"CON_OUT_TAIL", CON_OUT_TAIL},
 	{"CON_OUT_FLAGS", CON_OUT_FLAGS},
+	{"CON_OUT_RESERVED", 0x41C},
 }
 
 func f201KernelRegions() []layoutRegion {
@@ -217,10 +219,17 @@ func TestConsoleFrame(t *testing.T) {
 		for _, h := range consoleHeaderOffsets {
 			putPhysWord(r.m, uint32(ConsoleFramePhys)+h.offset, 0xDEADBEEF)
 		}
+		populated := kernelBoundary + r.k.label(t, "setup_end_populate_bitmap")
+		bitCleared := false
 		readyAddr := asmStatusAddr + StatusReadyOffset
 		readyChecked := false
 		var readyErr error
 		r.s.onStep = append(r.s.onStep, func(Instruction, uint32) {
+			if !bitCleared && r.m.registers[pc] == populated {
+				bitCleared = true
+				w := physWord(r.m, uint32(ConsoleBitmapWordPhys))
+				putPhysWord(r.m, uint32(ConsoleBitmapWordPhys), w&^ConsoleBitmapBitMask)
+			}
 			if !readyChecked && physWord(r.m, readyAddr) == 1 {
 				readyChecked = true
 				readyErr = validateConsoleBootState(r.m)
@@ -229,6 +238,9 @@ func TestConsoleFrame(t *testing.T) {
 
 		r.runSetup()
 
+		if !bitCleared {
+			t.Fatal("setup never reached setup_end_populate_bitmap")
+		}
 		if !readyChecked {
 			t.Fatal("setup never set status.ready")
 		}
@@ -240,20 +252,6 @@ func TestConsoleFrame(t *testing.T) {
 		}
 		if err := validateConsoleBootState(r.m); err != nil {
 			t.Fatalf("console boot state after setup: %v", err)
-		}
-		if word := physWord(r.m, 0x3010F048); word&0x00000400 == 0 {
-			t.Fatalf("bitmap word 0x3010F048 = %#x, want bit 0x00000400 set", word)
-		}
-		if pte := physWord(r.m, asmKPTR+ConsoleFrameIndex*4); pte != isPteMappedMask|ConsoleFrameIndex {
-			t.Fatalf("KPTR[0x3012A] = %#x, want %#x", pte, isPteMappedMask|ConsoleFrameIndex)
-		}
-		if phys, ok := r.m.lookupPhysical(uint32(ConsoleKernelVA), 4); !ok || phys != uint32(ConsoleFramePhys) {
-			t.Fatalf("lookupPhysical(%#x) = (%#x, %t), want (%#x, true)", ConsoleKernelVA, phys, ok, ConsoleFramePhys)
-		}
-		for _, h := range consoleHeaderOffsets {
-			if got := physWord(r.m, uint32(ConsoleFramePhys)+h.offset); got != 0 {
-				t.Fatalf("%s (+%#03x) = %#x after setup, want 0", h.name, h.offset, got)
-			}
 		}
 	})
 
@@ -301,13 +299,17 @@ func TestConsoleFrame(t *testing.T) {
 		}
 
 		// Positive check (kernel page): 0x3012A reserved, 0x3012B free -> skips 0x3012A, maps 0x3012B.
+		// Save and restore KPTR[0] so kernel page 0 continues pointing at kernel code.
+		origKPTR0 := physWord(m, asmKPTR)
 		putPhysWord(m, uint32(ConsoleBitmapWordPhys), (ConsoleBitmapBitMask-1)|ConsoleBitmapBitMask)
 		callMapPage(0xC0000)
+		gotKPTR0 := physWord(m, asmKPTR)
+		putPhysWord(m, asmKPTR, origKPTR0)
 		if m.registers[w9] != 0 {
 			t.Fatalf("kernel map_page returned W9=%#x, want 0", m.registers[w9])
 		}
-		if m.registers[w7] != wantNextPTE || physWord(m, asmKPTR) != wantNextPTE {
-			t.Fatalf("kernel map_page W7=%#x KPTR[0]=%#x, want %#x (frame 0x3012B)", m.registers[w7], physWord(m, asmKPTR), wantNextPTE)
+		if m.registers[w7] != wantNextPTE || gotKPTR0 != wantNextPTE {
+			t.Fatalf("kernel map_page W7=%#x KPTR[0]=%#x, want %#x (frame 0x3012B)", m.registers[w7], gotKPTR0, wantNextPTE)
 		}
 	})
 

@@ -112,7 +112,8 @@ setup:
     OR W2, W2, W1
     STORE W2, W0
 
-    ; Zero the six console header/counter words so both rings start empty.
+    ; Zero the six console header/counter words and the two reserved words (+0x00C, +0x41C)
+    ; so both rings start empty and reserved slots match the signed #48 §3.2 layout.
     ; MV sign-extends #0xA000 to 0xFFFFA000 (-0x6000), so high half is 0x3013:
     ; 0x30130000 - 0x6000 = 0x3012A000.
     MV W0, #0x3013
@@ -128,6 +129,8 @@ setup:
     STORE W1, W3           ; CON_IN_TAIL (+0x004) = 0
     ADD W3, W3, W2
     STORE W1, W3           ; CON_IN_FLAGS (+0x008) = 0
+    ADD W3, W3, W2
+    STORE W1, W3           ; CON_IN_RESERVED (+0x00C) = 0
     MV W3, #0x410
     ADD W3, W0, W3
     STORE W1, W3           ; CON_OUT_HEAD (+0x410) = 0
@@ -135,6 +138,8 @@ setup:
     STORE W1, W3           ; CON_OUT_TAIL (+0x414) = 0
     ADD W3, W3, W2
     STORE W1, W3           ; CON_OUT_FLAGS (+0x418) = 0
+    ADD W3, W3, W2
+    STORE W1, W3           ; CON_OUT_RESERVED (+0x41C) = 0
 
     MV W0, #-1
     MV W1, #0x4010
