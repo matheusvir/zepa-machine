@@ -25,7 +25,14 @@ func newFullTier(t *testing.T) *Machine {
 // can keep stepping the real kernel with the same stepper and labels.
 func newFullTierRun(t *testing.T) *asmSetupRun {
 	t.Helper()
-	r := newASMSetupRun(t)
+	return newFullTierRunBytes(t, RunnerMinimumBackingBytes)
+}
+
+// newFullTierRunBytes is newFullTierRun on a chosen backing, for tiers that
+// need more than the single user frame of the minimum backing.
+func newFullTierRunBytes(t *testing.T, bytes uint32) *asmSetupRun {
+	t.Helper()
+	r := newASMSetupRunBytes(t, bytes)
 	r.runSetup()
 	if got := r.m.registers[kptr]; got != 0x30009024 {
 		t.Fatalf("full-tier KPTR = %#x, want #0x30009024", got)
