@@ -2,9 +2,11 @@
 
 This document and the declarations in `kernel_layout.go` and
 `control_contract.go` are definitions only. They do not implement a loader,
-queue, controller, image store, init/exec service, handler, or operational
-stub. The physical layout below is in use: the Go host and debugger (F2-05)
-and the ASM kernel (F2-06) address it. The control-map protocol beyond the
+image store, init/exec service, handler, or operational stub. The physical
+layout below is in use: the Go host and debugger (F2-05) and the ASM kernel
+(F2-06) address it. The host control FIFO and the capture of the result and
+event mailboxes are implemented in `control.go` (F2-13); see "Host control
+FIFO and result store" below. The rest of the control-map protocol beyond the
 kernel status record is still a definition only. This contract is scoped to
 F2-01 issue #17; it does not replace the project's syscall/argv source of
 truth.
@@ -221,6 +223,50 @@ are copied into descriptor `Generation`, so gaps are expected.
   failed=5. Zero is reserved for “none” in enum fields. Termination code 3
   remains insufficient frames and code 4 is invalid reference/image; do not
   redefine existing codes 1–2 or any other syscall meaning.
+
+### Host control FIFO and result store (F2-13)
+
+`control.go` implements the host side of the ordering rules above. Its
+design follows io_uring: a submission FIFO, a completion store, and explicit
+acknowledgment by the reader.
+
+* **Submission.** `Submit` validates the request (registered kind, flags 0,
+  no preset RequestID or tokens), allocates the next RequestID, and appends
+  it to a FIFO of `ControlQueueCapacity` (8) entries. It never blocks: a
+  full FIFO returns `ErrControlQueueFull`. RequestIDs start at 1 and are
+  never recycled; exhaustion returns `ErrControlRequestIDsExhausted`.
+* **Admission.** The CPU owner admits the head of the FIFO at a safe point
+  when the host bootstrap is published, `status.ready=1`, no guest operation
+  phase is active, the result and event slots are drained, no transaction is
+  in service, and the host store has room for one operation's records (one
+  result, two events). The admitted request is the single control
+  transaction in service. Its `ControlOperation.Start` runs under the machine
+  mutex; off-lock work (assembly) reports back with
+  `ControlTransaction.Continue`, which runs at a later instruction boundary
+  outside a handler. The transaction ends only when a result carrying its
+  RequestID is captured.
+* **Capture.** The designated reader of the result and event slots is the
+  CPU owner. After every instruction it copies each slot whose valid token
+  differs from its ack into the host store and writes the ack, so a slot is
+  free before the next instruction. The copy does not reference the PCB, so
+  it survives PCB removal and PID reuse.
+* **Two acknowledgment layers.** The slot ack in RAM is written by capture
+  and means "stored on the host". Host consumers (the TUI) read and
+  acknowledge the host copy through `ReadResult`/`AckResult` and
+  `ReadEvent`/`AckEvent`: the oldest record is returned until it is
+  acknowledged by its `ValidToken`, and reading never acknowledges. Results
+  and events are independent streams; a terminal result may be read before
+  the event that preceded it.
+* **Backpressure.** The store holds one full FIFO of records
+  (`ControlResultStoreCapacity` 8, `ControlEventStoreCapacity` 16). Requests
+  admitted through the FIFO always fit because of the admission reservation.
+  Exec events do not pass through admission: if the store is full, the event
+  stays unacknowledged in its slot, `event_publish` returns 6 (slot busy),
+  and the kernel keeps its bounded pending event as described above. No
+  record is dropped.
+* **Lock order.** The machine mutex, then the control mutex. Code holding the
+  control mutex never takes the machine mutex, and no lock is held while
+  waiting for the CPU, a reader, or off-lock work.
 
 ### Concrete load → init → exec-failed trace (contract example only)
 
