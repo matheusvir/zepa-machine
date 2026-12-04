@@ -1,7 +1,7 @@
 name: Discord notifications
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, ready_for_review, review_requested, closed]
   pull_request_review:
     types: [submitted]
@@ -305,7 +305,7 @@ jobs:
               notifications = []
               if name == "workflow_dispatch":
                   notifications = [("updates", f"Manual test — {clean(repo)} by {actor}.", []), ("alerts", f"Manual alert test — {clean(repo)} by {actor}.", [])]
-              elif name in ("pull_request_target", "pull_request_review"):
+              elif name in ("pull_request", "pull_request_review"):
                   pr = event.get("pull_request") or {}
                   title, pr_url = clean(pr.get("title") or "(untitled)"), pr.get("html_url", "")
                   number, author = pr.get("number", event.get("number", "?")), (pr.get("user") or {}).get("login", "")
@@ -315,9 +315,9 @@ jobs:
                   payload_users = [(event.get("review") or {}).get("user")] + list(pr.get("requested_reviewers") or [])
                   reviewer, reviewer_problem = reviewer_login(issue, author, payload_users) if issue else (None, warning)
                   planned = bool(reviewer)
-                  if name == "pull_request_target" and action == "review_requested":
+                  if name == "pull_request" and action == "review_requested":
                       pass  # GitHub already delivered the request; avoid duplicate pings.
-                  elif name == "pull_request_target" and action in ("opened", "reopened", "ready_for_review"):
+                  elif name == "pull_request" and action in ("opened", "reopened", "ready_for_review"):
                       if not pr.get("draft"):
                           reviewer_id = next((user.get("id") for user in payload_users if isinstance(user, dict) and planned and str(user.get("login", "")).casefold() == reviewer.casefold()), None)
                           ping, user_id = mention(reviewer, reviewer_id) if planned else ("", None)
@@ -361,7 +361,7 @@ jobs:
                                   else:
                                       text += " This approval was not by the planned reviewer; no lead was pinged."
                               notifications.append(("updates", text + f" {pr_url}", ids))
-                  elif name == "pull_request_target" and action == "closed":
+                  elif name == "pull_request" and action == "closed":
                       if pr.get("merged"):
                           text = f"{actor} merged PR #{number} {title}: {pr_url}. Issue status is unchanged here."
                       else:
