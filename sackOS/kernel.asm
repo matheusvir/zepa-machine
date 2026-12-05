@@ -792,6 +792,14 @@ syscall_int:
     CMP W9, W1
     BEQ rele
 
+    MV W1, #6
+    CMP W9, W1
+    BEQ console_read_handler
+
+    MV W1, #7
+    CMP W9, W1
+    BEQ console_write_handler
+
     ; Invalid Syscall: pcb_v[running_pid].w9 = -1
     MV W0, #0x30
     MV W1, #16
