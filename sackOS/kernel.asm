@@ -310,7 +310,7 @@ exception_supervisor:
         CMP ECR W0
         BEQ page_fault_exc
 
-        JUMP #0   ; invalid exception cause, panic
+        JUMP console_dispatch
 ; INTERRUPTIONS
 
 
@@ -3263,3 +3263,19 @@ event_publish:
   event_publish_busy:
     MV W9, #6
     JMPR W8
+
+; console_dispatch continues jumpToHandler for cause 6 (consoleInt, F1-05),
+; appended here so no existing label moves. W0 = 5 and W1 = 1 on entry.
+console_dispatch:
+    ADD W0 W0 W1
+
+    CMP ECR W0
+    BEQ console_int
+
+    JUMP #0   ; invalid exception cause, panic
+
+; console_int: the host enqueued input or set EOF. Waking console readers is
+; F1-05 subtask 4; schedule already covers both a running process and the idle
+; loop (running_pid = -1), where an MRET would never pick a ready reader.
+console_int:
+    JUMP schedule

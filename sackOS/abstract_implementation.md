@@ -141,6 +141,14 @@ kill(running_pid)
   MRET //make sure to make EPC point to the instruction before what it currently is
 ```
 
+## console_int()
+Cause 6, raised at a safe point after the host enqueued console input or set
+EOF. The dispatch for it (`console_dispatch`) is appended at the end of the
+kernel so no existing label moves; an unknown cause still panics there.
+```
+schedule()  // waking console readers is added by F1-05 subtask 4
+```
+
 # Syscall handlers
 
 ## fork() - ID 0
