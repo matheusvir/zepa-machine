@@ -15,6 +15,7 @@ import (
 
 const (
 	kernelMappingOffset = machine.KernelVirtualOffset // kernel mapeado 3GB acima
+	bootstrapSourceFile = "asm/samples/exec_intermediate.asm"
 )
 
 func main() {
@@ -28,6 +29,14 @@ func main() {
 	if err != nil {
 		fmt.Printf("Error: %v\n", err)
 		return
+	}
+	if err := validateKernelBinary(binaryCode); err != nil {
+		log.Fatalf("kernel validation failed: %v", err)
+	}
+
+	bootstrapCode, err := assembleHostBootstrap()
+	if err != nil {
+		log.Fatalf("bootstrap preparation failed: %v", err)
 	}
 
 	memorySize, err := parseMemorySize(os.Args[1])
@@ -51,14 +60,105 @@ func main() {
 	}
 
 	machine := machine.NewMachine(memorySize, true)
+	controlRegion, err := hostControlRegion(machine.GetMemory())
+	if err != nil {
+		log.Fatalf("control region unavailable: %v", err)
+	}
 	machine.LoadProgram(binaryCode)
 
 	if err := initializeKernelGlobals(machine.GetMemory(), uint32(timeSlice)); err != nil {
 		log.Fatalf("Initialize kernel globals: %v", err)
 	}
+	if err := publishHostBootstrap(controlRegion, bootstrapCode); err != nil {
+		log.Fatalf("Publish host bootstrap: %v", err)
+	}
 
 	go machine.Boot()
 	runTUIWithMachine(machine)
+}
+
+func validateKernelBinary(code []byte) error {
+	if len(code) == 0 {
+		return fmt.Errorf("kernel binary is empty")
+	}
+	maxBytes := uint64(machine.KernelCodeEnd - machine.KernelCodeStart)
+	if uint64(len(code)) > maxBytes {
+		return fmt.Errorf("kernel binary is %d bytes; code reservation allows at most %#x", len(code), maxBytes)
+	}
+	return nil
+}
+
+func assembleHostBootstrap() ([]byte, error) {
+	return assembleBootstrap(bootstrapSourceFile)
+}
+
+func assembleBootstrap(sourceFile string) ([]byte, error) {
+	code, err := assembler.RunAssembler(sourceFile)
+	if err != nil {
+		return nil, fmt.Errorf("assemble %s: %w", sourceFile, err)
+	}
+	if err := validateHostBootstrap(code); err != nil {
+		return nil, fmt.Errorf("validate %s: %w", sourceFile, err)
+	}
+	return code, nil
+}
+
+func validateHostBootstrap(code []byte) error {
+	if uint64(len(code)) > uint64(machine.ControlExecutableBytesSize) {
+		return fmt.Errorf("bootstrap is %d bytes; control range allows at most %d", len(code), machine.ControlExecutableBytesSize)
+	}
+	if err := machine.ValidateExecutableBootstrapLength(uint32(len(code))); err != nil {
+		return fmt.Errorf("bootstrap length %d: %w", len(code), err)
+	}
+	return nil
+}
+
+func hostControlRegion(memory []byte) ([]byte, error) {
+	start, end, err := hostControlRegionBounds(uint64(len(memory)))
+	if err != nil {
+		return nil, err
+	}
+	return memory[int(start):int(end)], nil
+}
+
+func hostControlRegionBounds(backingBytes uint64) (uint64, uint64, error) {
+	start := uint64(machine.ControlRegionStart)
+	end := start + uint64(machine.ControlUsedBytes)
+	if end < start || end > backingBytes {
+		return 0, 0, fmt.Errorf("control range [%#x,%#x) exceeds memory backing (%d bytes)", start, end, backingBytes)
+	}
+	return start, end, nil
+}
+
+// publishHostBootstrap prepares the shared control records and executable
+// bytes. Bootstrap Ready is published last; kernel status Ready belongs to ASM.
+func publishHostBootstrap(control, bootstrap []byte) error {
+	if uint64(len(control)) < uint64(machine.ControlUsedBytes) {
+		return fmt.Errorf("control view is %d bytes; need %d", len(control), machine.ControlUsedBytes)
+	}
+	if err := validateHostBootstrap(bootstrap); err != nil {
+		return err
+	}
+
+	used := control[:machine.ControlUsedBytes]
+	clear(used)
+	copy(used[machine.ControlExecutableBytesOffset:machine.ControlExecutableBytesOffset+uint32(len(bootstrap))], bootstrap)
+
+	putControlWord := func(offset, value uint32) {
+		binary.LittleEndian.PutUint32(used[offset:offset+machine.ControlWordBytes], value)
+	}
+	putControlWord(machine.BootstrapMagicOffset, machine.ControlMagic)
+	putControlWord(machine.BootstrapVersionOffset, machine.ControlProtocolVersion)
+	putControlWord(machine.BootstrapCapabilitiesOffset, machine.ControlCapabilitiesV1)
+	putControlWord(machine.BootstrapControlPhysicalOffset, uint32(machine.ControlRegionStart))
+	putControlWord(machine.BootstrapImagePhysicalOffset, uint32(machine.ImageWindowStart))
+	putControlWord(machine.BootstrapBufferPhysicalOffset, uint32(machine.TransferBufferStart))
+	putControlWord(machine.BootstrapExecutableLengthOffset, uint32(len(bootstrap)))
+
+	// The host ready word is the publication commit. Do not set kernel
+	// status.ready here; kernel.asm publishes that after setup completes.
+	putControlWord(machine.BootstrapReadyOffset, 1)
+	return nil
 }
 
 func initializeKernelGlobals(memory []byte, timeSlice uint32) error {
