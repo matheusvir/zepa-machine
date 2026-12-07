@@ -59,6 +59,10 @@ func main() {
 		log.Fatalf("Conversion failed: %v", err)
 	}
 
+	if _, _, err := hostControlRegionBounds(uint64(memorySize)); err != nil {
+		log.Fatalf("memory_size cannot back the control region: %v", err)
+	}
+
 	machine := machine.NewMachine(memorySize, true)
 	controlRegion, err := hostControlRegion(machine.GetMemory())
 	if err != nil {
