@@ -181,9 +181,11 @@ var kernelRelocations = []layoutProbe{
 	{name: "bitmap.extension", anchor: relocationAnchor{"setup", 48}, want: 15, kind: probeImmediate},
 
 	// Kernel stack top, control region base and status record.
-	{name: "stack.top", anchor: relocationAnchor{"setup", 64}, start: 62, want: 0xFFFD0000, kind: probeRegister, register: sp},
-	{name: "control.region.base", anchor: relocationAnchor{"setup", 70}, start: 68, want: 0x3FFD0000, kind: probeRegister, register: w0},
-	{name: "status.physical", anchor: relocationAnchor{"setup", 72}, start: 68, want: 0x3FFD0100, kind: probeRegister, register: w0},
+	// F1-03's console-frame initialization is between bitmap setup and stack
+	// setup, so these ordinals follow the expanded setup sequence on this base.
+	{name: "stack.top", anchor: relocationAnchor{"setup", 98}, start: 96, want: 0xFFFD0000, kind: probeRegister, register: sp},
+	{name: "control.region.base", anchor: relocationAnchor{"setup", 104}, start: 102, want: 0x3FFD0000, kind: probeRegister, register: w0},
+	{name: "status.physical", anchor: relocationAnchor{"setup", 106}, start: 102, want: 0x3FFD0100, kind: probeRegister, register: w0},
 
 	// Executable patches: the bitmap bases after setup. kill no longer builds
 	// one: it passes the target PCB to page_release, which repeats the
