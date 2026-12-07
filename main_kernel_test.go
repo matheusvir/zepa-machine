@@ -183,9 +183,15 @@ func TestPublishHostBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	control := bytes.Repeat([]byte{0xA5}, int(machine.ControlUsedBytes))
+	const guardBytes = 16
+	backing := bytes.Repeat([]byte{0xA5}, int(machine.ControlUsedBytes)+2*guardBytes)
+	control := backing[guardBytes : guardBytes+int(machine.ControlUsedBytes)]
 	if err := publishHostBootstrap(control, bootstrap); err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.Equal(backing[:guardBytes], bytes.Repeat([]byte{0xA5}, guardBytes)) ||
+		!bytes.Equal(backing[guardBytes+int(machine.ControlUsedBytes):], bytes.Repeat([]byte{0xA5}, guardBytes)) {
+		t.Fatal("bootstrap publication wrote outside the control view")
 	}
 
 	for _, check := range []struct {
