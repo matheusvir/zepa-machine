@@ -840,6 +840,10 @@ syscall_int:
     CMP W9, W1
     BEQ rele
 
+    MV W1, #5
+    CMP W9, W1
+    BEQ exec
+
     ; Invalid Syscall: pcb_v[running_pid].w9 = -1
     MV W0, #0x30
     MV W1, #16
@@ -3263,3 +3267,263 @@ event_publish:
   event_publish_busy:
     MV W9, #6
     JMPR W8
+
+
+; ---------------------------------------------------------------------------
+; exec(image_id): syscall ID 5, preparation phase (F2-14, zesh#30).
+;
+; Replaces the caller's program with the loaded image named by image_id; the
+; caller keeps its PID, PCB and family. This phase validates the image,
+; publishes exec-started, releases the old pages and maps zeroed new pages,
+; then stops at exec_pages_prepared. Every failure goes to exec_fail. F2-18
+; continues from exec_pages_prepared (copy and resume), F2-22 from exec_fail.
+;
+; In:  from syscall_int with W9 = 5: kernel mode, MMU on, interrupts off, the
+;      caller's context saved in pcb_v[running_pid]. The ImageID is the saved
+;      W8 (PCB +52), because exception_supervisor reuses the live W8.
+;
+; Frame: SP = kernel_stack_pointer - 32 for the rest of the handler. Helpers
+; restore SP and map_page uses no stack, so each field is at a fixed offset:
+;   SP+0x00 PID                        SP+0x10 pages needed, 1-16
+;   SP+0x04 ImageID                    SP+0x14 pages prepared (next page id)
+;   SP+0x08 PCB kernel virtual address SP+0x18 stage, 0 while running
+;   SP+0x0C payload length, 0 before acceptance   SP+0x1C reason
+; Stages: 1 validation (reason = validator result 1, 2 or 5),
+;         2 start-publication (reason = publisher result 5 or 6),
+;         3 release (reason 5), 4 allocation (reason 3).
+; ---------------------------------------------------------------------------
+exec:
+  MV K0, #0xC000
+  MV W1, #16
+  SHL K0, K0, W1          ; K0 = kernel boundary 0xC0000000
+
+  MV W1, #0x4010          ; #0x4010 running_pid
+  ADD W1, K0, W1
+  LOAD W0, W1             ; W0 = PID
+
+  MV W2, #0x30
+  MV W3, #16
+  SHL W2, W2, W3
+  MV W3, #0x50
+  ADD W2, W2, W3          ; W2 = pcb_size 0x300050
+  MUL W4, W0, W2
+  MV W3, #0x4024          ; #0x4024 pcb_vector
+  ADD W3, K0, W3
+  ADD W4, W3, W4          ; W4 = pcb_v[PID] virtual address
+
+  MV W1, #52
+  ADD W1, W4, W1
+  LOAD W1, W1             ; W1 = saved W8 = ImageID
+
+  MV W2, #0x4018          ; #0x4018 kernel_stack_pointer
+  ADD W2, K0, W2
+  LOAD SP, W2             ; SP = kernel stack (the caller's SP is saved in its PCB)
+  MV W2, #32
+  SUB SP, SP, W2          ; SP = frame base 0xFFFCFFE0
+
+  STORE W0, SP            ; +0x00 PID
+  MV W2, #4
+  ADD W3, SP, W2
+  STORE W1, W3            ; +0x04 ImageID
+  ADD W3, W3, W2
+  STORE W4, W3            ; +0x08 PCB VA
+  MV W5, #0
+  ADD W3, W3, W2
+  STORE W5, W3            ; +0x0C length = 0
+  ADD W3, W3, W2
+  STORE W5, W3            ; +0x10 pages needed = 0
+  ADD W3, W3, W2
+  STORE W5, W3            ; +0x14 pages prepared = 0
+  ADD W3, W3, W2
+  STORE W5, W3            ; +0x18 stage = 0
+  ADD W3, W3, W2
+  STORE W5, W3            ; +0x1C reason = 0
+
+  ; 2. Validate before any destructive effect. image_validate and
+  ;    event_publish preserve W0-W4, K0 and SP: W0 = PID, W1 = ImageID and
+  ;    W4 = PCB VA stay valid through step 3.
+  MV W9, #0
+  ADD W9, W1, W9          ; W9 = ImageID
+  MV W5, #4
+  ADD W8, PC, W5          ; W8 = return address
+  JUMP image_validate
+  MV W5, #0
+  CMP W9, W5
+  BEQ exec_validated
+  MV W2, #0
+  ADD W2, W9, W2          ; W2 = validator result (1, 2 or 5)
+  MV W3, #1               ; stage 1: validation
+  JUMP exec_fail_store
+
+  exec_validated:
+  MV W5, #0x0C
+  ADD W5, SP, W5
+  STORE W7, W5            ; +0x0C payload length
+  MV W6, #0xFFF
+  ADD W6, W7, W6
+  MV W5, #-12
+  SHL W6, W6, W5          ; W6 = pages needed = (length + 0xFFF) >> 12, 1-16
+  MV W5, #0x10
+  ADD W5, SP, W5
+  STORE W6, W5            ; +0x10 pages needed
+
+  ; 3. Publish exec-started before anything is destroyed.
+  MV W2, #0               ; reason 0 (none)
+  MV W3, #0               ; RequestID 0 (none) until F2-13 allocates trap requests
+  MV W5, #3               ; kind 3: exec-started
+  ; MV sign-extends #0xFFFD; the shift drops it: W7 = 0xFFFD0180.
+  MV W7, #0xFFFD
+  MV W6, #16
+  SHL W7, W7, W6
+  MV W6, #0x180
+  ADD W7, W7, W6          ; W7 = event slot virtual (physical 0x3FFD0180)
+  MV W6, #4
+  ADD W8, PC, W6          ; W8 = return address
+  JUMP event_publish
+  MV W5, #0
+  CMP W9, W5
+  BEQ exec_started
+  MV W2, #0
+  ADD W2, W9, W2          ; W2 = publisher result (5 or 6)
+  MV W3, #2               ; stage 2: start-publication
+  JUMP exec_fail_store
+
+  exec_started:
+  ; 4. Select the caller's own table, even though schedule normally left it
+  ;    there: map_page writes the PTEs and pages_used through UPTR, so no page
+  ;    write happens under a UPTR this handler did not choose.
+  MV W5, #80
+  ADD W5, W4, W5          ; W5 = pcb_v[PID].page_table virtual address
+  SUB UPTR, W5, K0        ; UPTR = its physical address
+
+  ; 5. Release the old pages without terminating the caller: no kill, no
+  ;    schedule. page_release preserves W0-W4, K0 and SP.
+  MV W7, #0
+  ADD W7, W4, W7          ; W7 = PCB VA
+  MV W6, #80
+  ADD W6, W7, W6          ; W6 = page table VA (W7 + 80)
+  MV W5, #4
+  ADD W8, PC, W5          ; W8 = return address
+  JUMP page_release
+  MV W5, #0
+  CMP W9, W5
+  BEQ exec_released
+  MV W2, #5               ; reason 5: invalid-layout
+  MV W3, #3               ; stage 3: release
+  JUMP exec_fail_store
+
+  exec_released:
+  ; 6. Allocate and zero the new pages one at a time, from virtual page 0.
+  ;    map_page clobbers W0-W7, K0 and K1, so each iteration reloads its
+  ;    values from the frame.
+  exec_map_loop:
+  MV W5, #0x14
+  ADD W5, SP, W5
+  LOAD W9, W5             ; W9 = pages prepared = next page ID
+  MV W6, #0x10
+  ADD W6, SP, W6
+  LOAD W6, W6             ; W6 = pages needed
+  CMP W9, W6
+  BEQ exec_map_done
+  MV W5, #4
+  ADD W8, PC, W5          ; W8 = return address
+  JUMP map_page
+  MV W5, #0
+  CMP W9, W5              ; check the result before using the page
+  BEQ exec_map_ok
+  MV W2, #3               ; reason 3: no-frames
+  MV W3, #4               ; stage 4: allocation
+  JUMP exec_fail_store
+
+  exec_map_ok:
+  MV K0, #0xC000
+  MV W5, #16
+  SHL K0, K0, W5          ; K0 = 0xC0000000 again
+  MV W5, #0x14
+  ADD W5, SP, W5
+  LOAD W6, W5             ; W6 = page ID just mapped
+  MV W0, #12
+  SHL W0, W6, W0          ; W0 = its user virtual address
+  MV W1, #4096
+  ADD W1, W0, W1          ; W1 = end of the page
+  MV W2, #0
+  MV W3, #4
+  ; Zero through the user VA: the MMU translates it with the caller's UPTR,
+  ; the only way the kernel reaches a frame at or above 0x40000.
+  exec_zero_loop:
+    STORE W2, W0
+    ADD W0, W0, W3
+    STORE W2, W0
+    ADD W0, W0, W3
+    STORE W2, W0
+    ADD W0, W0, W3
+    STORE W2, W0
+    ADD W0, W0, W3
+    CMP W0, W1
+    BLT exec_zero_loop
+  MV W7, #1
+  ADD W6, W6, W7
+  STORE W6, W5            ; +0x14 pages prepared += 1
+  JUMP exec_map_loop
+
+  exec_map_done:
+  ; 7. Every page is mapped and zeroed: load the exec_pages_prepared
+  ;    registers. K0 is 0xC0000000 (set by exec_map_ok, or kept by
+  ;    page_release before the first iteration).
+  LOAD W0, SP             ; W0 = PID
+  MV W6, #4
+  ADD W5, SP, W6
+  LOAD W1, W5             ; W1 = ImageID
+  ADD W5, W5, W6
+  LOAD W4, W5             ; W4 = PCB VA
+  ADD W5, W5, W6
+  LOAD W2, W5             ; W2 = payload length
+  ADD W5, W5, W6
+  ADD W5, W5, W6
+  LOAD W3, W5             ; W3 = pages prepared
+  JUMP exec_pages_prepared
+
+
+; exec_fail_store: shared failure path. In: W2 = reason, W3 = stage, SP =
+; frame base. Records stage and reason in the frame, then loads the exec_fail
+; registers from it.
+exec_fail_store:
+  MV K0, #0xC000
+  MV W5, #16
+  SHL K0, K0, W5          ; K0 = 0xC0000000 (map_page clobbers it)
+  MV W5, #0x18
+  ADD W5, SP, W5
+  STORE W3, W5            ; +0x18 stage
+  MV W6, #4
+  ADD W5, W5, W6
+  STORE W2, W5            ; +0x1C reason
+  LOAD W0, SP             ; W0 = PID
+  ADD W5, SP, W6
+  LOAD W1, W5             ; W1 = ImageID
+  MV W5, #0x14
+  ADD W5, SP, W5
+  LOAD W4, W5             ; W4 = pages prepared
+  JUMP exec_fail
+
+
+; exec_pages_prepared: every page of the new image is mapped and zeroed.
+; F2-18 replaces this self-jump (JUMP #0) with the copy and the resume.
+;   W0 = PID, W1 = ImageID, W2 = payload length,
+;   W3 = pages prepared (= pages needed), W4 = PCB VA,
+;   SP = frame base, UPTR = caller's table, K0 = 0xC0000000, interrupts off.
+; Until F2-18 the CPU stays here: a SYSCALL #5 halts the kernel.
+exec_pages_prepared:
+  JUMP exec_pages_prepared
+
+
+; exec_fail: exec failed at the stage in W3. F2-22 replaces this self-jump
+; (JUMP #0) with exec-failed publication and the caller's termination.
+;   W0 = PID, W1 = ImageID, W2 = reason or publisher result, W3 = stage,
+;   W4 = pages prepared, SP = frame base, K0 = 0xC0000000, interrupts off.
+; UPTR is the caller's table from stage 3 on and unchanged from the trap
+; before. exec-started was published for stages 3 and 4, not for 1 and 2.
+; Stages 1-3 leave the caller's memory unchanged; stage 4 leaves the old pages
+; released and W4 new pages mapped, zeroed and counted.
+; Until F2-22 the CPU stays here: a SYSCALL #5 halts the kernel.
+exec_fail:
+  JUMP exec_fail

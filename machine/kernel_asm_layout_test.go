@@ -394,8 +394,16 @@ func isLegacyLayoutAccess(ev asmAccessEvent) bool {
 
 func newASMSetupRun(t *testing.T) *asmSetupRun {
 	t.Helper()
+	return newASMSetupRunBytes(t, RunnerMinimumBackingBytes)
+}
+
+// newASMSetupRunBytes is newASMSetupRun on a chosen backing. Setup stores the
+// backing size as memory_size, so a backing above the minimum leaves one free
+// user frame per extra page, starting at frame 0x40000.
+func newASMSetupRunBytes(t *testing.T, bytes uint32) *asmSetupRun {
+	t.Helper()
 	k := loadASMKernel(t)
-	m := NewMachine(int(RunnerMinimumBackingBytes), false)
+	m := NewMachine(int(bytes), false)
 	m.LoadProgram(k.image)
 	// The host globals, written as main_kernel.go writes them before Boot.
 	binary.LittleEndian.PutUint32(m.memory[GlobalAddress(GlobalMaxProcessesOffset):], PCBCount)
