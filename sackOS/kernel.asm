@@ -3517,8 +3517,177 @@ console_dispatch:
 
     JUMP #0   ; invalid exception cause, panic
 
-; console_int: the host enqueued input or set EOF. Waking console readers is
-; F1-05 subtask 4; schedule already covers both a running process and the idle
-; loop (running_pid = -1), where an MRET would never pick a ready reader.
+; PCB flags (offset 72): bit 0 is_mapped, bit 1 is_zombie, bit 2 is_waiting
+; (owned by wait), bits 3-4 scheduler_state (0 running, 1 ready, 2 blocked),
+; bit 5 console_wait (F1-05). A console reader is mapped, not a zombie, not
+; is_waiting, blocked and console_wait: flags & 0x3F == 0x31.
+
+; console_int: the host enqueued input or set EOF. Wakes at most one console
+; reader per read that can now return without blocking, then schedules:
+; schedule covers both a running process and the idle loop (running_pid = -1),
+; where an MRET would never pick a ready reader.
+; Reads available = LF bytes among the pending bytes, plus 1 for bytes after
+; the last LF, plus 1 when CON_IN_FLAGS.EOF is set. A woken reader restarts
+; read (con_block_reader rewinds its PC), so a reader woken for input that
+; another reader consumed first simply blocks again. Counters that claim more
+; than 1024 pending bytes come from a host bug and wake nobody. Waiters are
+; woken in PID order; wait-blocked, zombie, unmapped and running PCBs are never
+; written.
 console_int:
+    MV W1, #4
+    ADD W8, PC, W1
+    JUMP con_in_pending
+    MV W5, #0
+    ADD W0, W9, W5          ; W0 = pending, from one CON_IN_HEAD snapshot
+
+    MV W1, #4
+    ADD W8, PC, W1
+    JUMP con_in_flags
+    MV W5, #0
+    ADD W1, W9, W5          ; W1 = CON_IN_FLAGS
+
+    MV W5, #0x400
+    CMP W0, W5
+    BGT console_int_schedule ; corrupt counters: wake nobody
+
+    ; W6 = CON_IN_BUF, W3 = cursor = CON_IN_TAIL, W7 = end = tail + pending.
+    ; Only the kernel moves the tail, and the bytes below the snapshot are
+    ; already published, so the scan is stable while the host enqueues more.
+    MV W6, #0xF013
+    MV W5, #16
+    SHL W6, W6, W5
+    MV W5, #0xA000
+    ADD W6, W6, W5          ; W6 = console frame
+    MV W5, #4
+    ADD W5, W6, W5
+    LOAD W3, W5             ; W3 = CON_IN_TAIL
+    ADD W7, W3, W0          ; W7 = end
+    MV W5, #0x10
+    ADD W6, W6, W5          ; W6 = CON_IN_BUF
+
+    MV W2, #0               ; W2 = reads available
+    MV W4, #0x0A            ; W4 = last byte seen; LF means no partial line
+
+    console_int_scan:
+      CMP W3, W7
+      BEQ console_int_scan_done
+      MV W5, #0x3FF
+      AND W4, W3, W5
+      ADD W4, W6, W4
+      LDB W4, W4            ; W4 = CON_IN_BUF[cursor & 0x3FF]
+      MV W5, #1
+      ADD W3, W3, W5
+      MV W5, #0x0A
+      CMP W4, W5
+      BEQ console_int_scan_line
+      JUMP console_int_scan
+    console_int_scan_line:
+      MV W5, #1
+      ADD W2, W2, W5        ; one complete line
+      JUMP console_int_scan
+
+    console_int_scan_done:
+    MV W5, #0x0A
+    CMP W4, W5
+    BEQ console_int_eof
+    MV W5, #1
+    ADD W2, W2, W5          ; bytes after the last LF
+
+    console_int_eof:
+    MV W5, #1
+    AND W5, W1, W5
+    MV W9, #0
+    CMP W5, W9
+    BEQ console_int_wake
+    MV W5, #1
+    ADD W2, W2, W5          ; EOF: one read returns 0
+
+    console_int_wake:
+    MV W8, #0xC000
+    MV W5, #16
+    SHL W8, W8, W5          ; W8 = kernel boundary
+    MV W5, #0x4000          ; #0x4000 MAX_PROCESSES
+    ADD W5, W8, W5
+    LOAD W7, W5             ; W7 = MAX_PROCESSES
+    MV W6, #0x30
+    MV W5, #16
+    SHL W6, W6, W5
+    MV W5, #0x50
+    ADD W6, W6, W5          ; W6 = PCB_SIZE (0x300050)
+    MV W5, #0x4024          ; #0x4024 pcb_vector
+    ADD W5, W8, W5
+    MV W9, #72
+    ADD W1, W5, W9          ; W1 = &pcb_v[0].flags
+    MV W3, #0               ; W3 = pid
+
+    console_int_wake_loop:
+      MV W5, #0
+      CMP W2, W5
+      BEQ console_int_schedule ; every available read has a reader
+      CMP W3, W7
+      BEQ console_int_schedule ; every PCB visited
+      LDB W4, W1            ; W4 = pcb_v[pid].flags
+      MV W5, #0x3F
+      AND W5, W4, W5
+      MV W9, #0x31
+      CMP W5, W9
+      BEQ console_int_wake_one
+      JUMP console_int_wake_next
+    console_int_wake_one:
+      MV W5, #-57           ; 0b11000111: clear console_wait and scheduler_state
+      AND W4, W4, W5
+      MV W5, #0x08          ; scheduler_state = ready
+      OR W4, W4, W5
+      STRB W4, W1
+      MV W5, #1
+      SUB W2, W2, W5
+    console_int_wake_next:
+      ADD W1, W1, W6
+      MV W5, #1
+      ADD W3, W3, W5
+      JUMP console_int_wake_loop
+
+    console_int_schedule:
+    JUMP schedule
+
+; con_block_reader: block the running process on console input (F1-05).
+; read (F1-06) jumps here when con_in_pending is 0 and CON_IN_FLAGS.EOF is
+; clear, after exception_supervisor saved the context. It moves the saved PC
+; back to the SYSCALL, so a woken reader runs read again from the start with
+; its saved registers; sets console_wait (bit 5) and scheduler_state = blocked,
+; leaving is_waiting (bit 2, owned by wait) alone; and jumps to schedule.
+; Never returns. Only console_int clears console_wait.
+con_block_reader:
+    MV W8, #0xC000
+    MV W5, #16
+    SHL W8, W8, W5          ; W8 = kernel boundary
+    MV W5, #0x4010          ; #0x4010 running_pid
+    ADD W5, W8, W5
+    LOAD W9, W5             ; W9 = running_pid
+    MV W1, #0x30
+    MV W5, #16
+    SHL W1, W1, W5
+    MV W5, #0x50
+    ADD W1, W1, W5          ; W1 = PCB_SIZE (0x300050)
+    MUL W1, W9, W1
+    MV W5, #0x4024          ; #0x4024 pcb_vector
+    ADD W5, W8, W5
+    ADD W1, W5, W1          ; W1 = &pcb_v[running_pid]
+
+    MV W5, #60
+    ADD W2, W1, W5          ; W2 = &pcb_v[running_pid].pc
+    LOAD W3, W2
+    MV W5, #4
+    SUB W3, W3, W5
+    STORE W3, W2            ; saved PC = the SYSCALL: read restarts on wake
+
+    MV W5, #72
+    ADD W2, W1, W5          ; W2 = &pcb_v[running_pid].flags
+    LDB W3, W2
+    MV W5, #-25             ; 0b11100111: clear scheduler_state
+    AND W3, W3, W5
+    MV W5, #0x30            ; console_wait | scheduler_state = blocked
+    OR W3, W3, W5
+    STRB W3, W2
+
     JUMP schedule

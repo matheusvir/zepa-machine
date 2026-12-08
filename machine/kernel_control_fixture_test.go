@@ -1243,17 +1243,19 @@ func TestKernelControlSnapshotStability(t *testing.T) {
 // (running_pid = -1) and checks that exception_supervisor reaches console_int
 // through console_dispatch instead of the invalid-cause panic, and that the
 // handler continues into schedule, which returns to the idle loop when no
-// process is ready.
+// process is ready. The console frame is mapped and empty, so the reader wake
+// (TestConsoleTransportReaderWake) finds nothing to wake.
 func TestKernelConsoleIntDispatch(t *testing.T) {
 	f := newKernelFixture(t)
 	f.identityPCBPages(0, 1)
+	f.mapKernel(uint32(ConsoleFramePhys))
 	f.put(uint32(GlobalAddress(GlobalMaxProcessesOffset)), 2)
 	f.put(uint32(GlobalAddress(GlobalRunningPIDOffset)), 0xFFFFFFFF)
 	f.enterException(consoleInt, "console_int", controlExceptionSteps)
 
 	s := f.runner("console_int escaped kernel")
 	toSchedule := kernelBoundary + f.labels["schedule"]
-	s.runBudget("console_int", 1, "console_int step budget", func(_ Instruction, _ uint32) bool {
+	s.runBudget("console_int", controlScheduleSteps, "console_int step budget", func(_ Instruction, _ uint32) bool {
 		return f.m.registers[pc] == toSchedule
 	})
 
