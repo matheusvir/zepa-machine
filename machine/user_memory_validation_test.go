@@ -217,6 +217,15 @@ func TestUserMemoryValidation(t *testing.T) {
 			}
 		}
 
+		// Zero-length header at 0xBFFFFFFC ends at 0xC0000000 (header only, no payload).
+		uvmPutWord(env.f.m.memory[frameHigh:frameHigh+pageSize], 0xFFC, 0)
+		for _, mode := range []uint32{0, 1} {
+			res := env.validate(0xBFFFFFFC, mode)
+			if res.w9 != 0 {
+				t.Fatalf("buffer=0xBFFFFFFC len=0 mode=%d: got %#x, want 0", mode, res.w9)
+			}
+		}
+
 		// Multi-page mapped buffer spanning page 0 -> page 1 (0x0F00 + 4 + 512 = 0x1104)
 		uvmPutWord(env.f.m.memory[frame0:frame0+pageSize], 0xF00, uvmMaxBuf)
 		for _, mode := range []uint32{0, 1} {
@@ -316,6 +325,14 @@ func TestUserMemoryValidation(t *testing.T) {
 			t.Fatalf("0xBFFFFE00+509: got %#x, want EFAULT (%#x)", res.w9, uvmEfault)
 		}
 
+		// 1 byte past 0xC0000000 from last word of user space: 0xBFFFFFFC + 4 + 1 == 0xC0000001
+		uvmPutWord(env.f.m.memory[frameHigh:frameHigh+pageSize], 0xFFC, 1)
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0xBFFFFFFC, mode); res.w9 != uvmEfault {
+				t.Fatalf("0xBFFFFFFC+1 mode=%d: got %#x, want EFAULT (%#x)", mode, res.w9, uvmEfault)
+			}
+		}
+
 		// 0xBFFFFF00 + 4 + 512 == 0xC0000104
 		uvmPutWord(env.f.m.memory[frameHigh:frameHigh+pageSize], 0xF00, 512)
 		if res := env.validate(0xBFFFFF00, 1); res.w9 != uvmEfault {
@@ -365,6 +382,164 @@ func TestUserMemoryValidation(t *testing.T) {
 			}
 			if env.hasLoadAt(res.loads, 0) {
 				t.Fatalf("unmapped page 0 buf=0 mode=%d performed LOAD at 0", mode)
+			}
+		}
+	})
+
+	t.Run("page-end-boundary", func(t *testing.T) {
+		env := newUVMEnv(t)
+		frame0 := env.allocFrame()
+
+		env.setRunningPID(0)
+		env.mapUserPage(0, 0, frame0)
+		env.unmapUserPage(0, 1)
+
+		userPage0 := env.f.m.memory[frame0 : frame0+pageSize]
+		kRegion := env.f.m.memory[env.kernelBufPhys : env.kernelBufPhys+64]
+		kDstVA := env.kernelBufVA + 16
+		kDst := kRegion[16 : 16+16]
+
+		// Exact page-end boundary: 0x0FF8 + 4 + 4 == 0x1000 (end - 1 == 0x0FFF in page 0).
+		uvmFillSentinel(userPage0, 0x21)
+		uvmPutWord(userPage0, 0x0FF8, 4)
+		wantFrom := []byte{0xD1, 0xD2, 0xD3, 0xD4}
+		copy(userPage0[0x0FFC:0x1000], wantFrom)
+
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0x0FF8, mode); res.w9 != 0 {
+				t.Fatalf("0x0FF8 len=4 mode=%d: got %#x, want 0", mode, res.w9)
+			}
+		}
+
+		uvmFillSentinel(kRegion, 0xA1)
+		kBeforeSnap := append([]byte(nil), kRegion[:16]...)
+		kAfterSnap := append([]byte(nil), kRegion[20:]...)
+		resFrom := env.copyFromUser(0x0FF8, kDstVA, 4)
+		if resFrom.w9 != 4 {
+			t.Fatalf("0x0FF8 copy_from_user count=4: got %#x, want 4", resFrom.w9)
+		}
+		if !bytes.Equal(kDst[:4], wantFrom) {
+			t.Fatalf("0x0FF8 copy_from_user payload = %x, want %x", kDst[:4], wantFrom)
+		}
+		if !bytes.Equal(kRegion[:16], kBeforeSnap) || !bytes.Equal(kRegion[20:], kAfterSnap) {
+			t.Fatalf("0x0FF8 copy_from_user count=4 modified surrounding kernel sentinels")
+		}
+
+		wantTo := []byte{0xE5, 0xE6, 0xE7, 0xE8}
+		copy(kDst[:4], wantTo)
+		userBefore := append([]byte(nil), userPage0...)
+		resTo := env.copyToUser(0x0FF8, kDstVA, 4)
+		if resTo.w9 != 4 {
+			t.Fatalf("0x0FF8 copy_to_user count=4: got %#x, want 4", resTo.w9)
+		}
+		if !bytes.Equal(userPage0[0x0FFC:0x1000], wantTo) {
+			t.Fatalf("0x0FF8 copy_to_user payload = %x, want %x", userPage0[0x0FFC:0x1000], wantTo)
+		}
+		if !bytes.Equal(userPage0[:0x0FFC], userBefore[:0x0FFC]) {
+			t.Fatalf("0x0FF8 copy_to_user count=4 modified header or preceding sentinels")
+		}
+
+		// Crossing 1 byte into unmapped page 1: 0x0FF8 + 4 + 5 == 0x1001 -> EFAULT (-2).
+		uvmPutWord(userPage0, 0x0FF8, 5)
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0x0FF8, mode); res.w9 != uvmEfault {
+				t.Fatalf("0x0FF8 len=5 mode=%d: got %#x, want EFAULT (%#x)", mode, res.w9, uvmEfault)
+			}
+		}
+
+		uvmFillSentinel(kRegion, 0xB2)
+		kBefore := append([]byte(nil), kRegion...)
+		resFromFail := env.copyFromUser(0x0FF8, kDstVA, 5)
+		if resFromFail.w9 != uvmEfault {
+			t.Fatalf("0x0FF8 copy_from_user count=5: got %#x, want EFAULT (%#x)", resFromFail.w9, uvmEfault)
+		}
+		if env.hasNonStackStore(resFromFail.stores) || !bytes.Equal(kRegion, kBefore) {
+			t.Fatalf("0x0FF8 copy_from_user count=5 modified kernel memory on EFAULT")
+		}
+
+		userBeforeFail := append([]byte(nil), userPage0...)
+		resToFail := env.copyToUser(0x0FF8, kDstVA, 5)
+		if resToFail.w9 != uvmEfault {
+			t.Fatalf("0x0FF8 copy_to_user count=5: got %#x, want EFAULT (%#x)", resToFail.w9, uvmEfault)
+		}
+		if env.hasNonStackStore(resToFail.stores) || !bytes.Equal(userPage0, userBeforeFail) {
+			t.Fatalf("0x0FF8 copy_to_user count=5 modified user memory on EFAULT")
+		}
+	})
+
+	t.Run("non-zero-invalid-pte", func(t *testing.T) {
+		env := newUVMEnv(t)
+		frame0 := env.allocFrame()
+
+		env.setRunningPID(0)
+		kRegion := env.f.m.memory[env.kernelBufPhys : env.kernelBufPhys+64]
+		kDstVA := env.kernelBufVA + 16
+		userPage0 := env.f.m.memory[frame0 : frame0+pageSize]
+
+		invalidPTEs := []uint32{0x00000005, 0x000FFFFF}
+
+		// Header page PTE has non-zero frame bits with valid bit 20 cleared.
+		for _, pte := range invalidPTEs {
+			env.setUserPTE(0, 2, pte)
+			for _, mode := range []uint32{0, 1} {
+				res := env.validate(0x2000, mode)
+				if res.w9 != uvmEfault {
+					t.Fatalf("header PTE=%#x mode=%d: got %#x, want EFAULT (%#x)", pte, mode, res.w9, uvmEfault)
+				}
+				if env.hasLoadAt(res.loads, 0x2000) {
+					t.Fatalf("header PTE=%#x mode=%d performed header LOAD", pte, mode)
+				}
+			}
+
+			uvmFillSentinel(kRegion, 0xC3)
+			kBefore := append([]byte(nil), kRegion...)
+			resFrom := env.copyFromUser(0x2000, kDstVA, 4)
+			if resFrom.w9 != uvmEfault {
+				t.Fatalf("header PTE=%#x copy_from_user: got %#x, want EFAULT (%#x)", pte, resFrom.w9, uvmEfault)
+			}
+			if env.hasNonStackStore(resFrom.stores) || !bytes.Equal(kRegion, kBefore) {
+				t.Fatalf("header PTE=%#x copy_from_user modified kernel memory on EFAULT", pte)
+			}
+
+			resTo := env.copyToUser(0x2000, kDstVA, 4)
+			if resTo.w9 != uvmEfault {
+				t.Fatalf("header PTE=%#x copy_to_user: got %#x, want EFAULT (%#x)", pte, resTo.w9, uvmEfault)
+			}
+			if env.hasNonStackStore(resTo.stores) {
+				t.Fatalf("header PTE=%#x copy_to_user performed non-stack store on EFAULT", pte)
+			}
+		}
+
+		// Multi-page buffer (0x0F00, header = 512): page 0 valid, page 1 non-zero PTE with bit 20 cleared.
+		env.mapUserPage(0, 0, frame0)
+		uvmFillSentinel(userPage0, 0x34)
+		uvmPutWord(userPage0, 0xF00, uvmMaxBuf)
+
+		for _, pte := range invalidPTEs {
+			env.setUserPTE(0, 1, pte)
+			for _, mode := range []uint32{0, 1} {
+				if res := env.validate(0x0F00, mode); res.w9 != uvmEfault {
+					t.Fatalf("multi-page page1 PTE=%#x mode=%d: got %#x, want EFAULT (%#x)", pte, mode, res.w9, uvmEfault)
+				}
+			}
+
+			uvmFillSentinel(kRegion, 0xD4)
+			kBefore := append([]byte(nil), kRegion...)
+			resFrom := env.copyFromUser(0x0F00, kDstVA, uvmMaxBuf)
+			if resFrom.w9 != uvmEfault {
+				t.Fatalf("multi-page page1 PTE=%#x copy_from_user: got %#x, want EFAULT (%#x)", pte, resFrom.w9, uvmEfault)
+			}
+			if env.hasNonStackStore(resFrom.stores) || !bytes.Equal(kRegion, kBefore) {
+				t.Fatalf("multi-page page1 PTE=%#x copy_from_user modified kernel memory on EFAULT", pte)
+			}
+
+			userBefore := append([]byte(nil), userPage0...)
+			resTo := env.copyToUser(0x0F00, kDstVA, uvmMaxBuf)
+			if resTo.w9 != uvmEfault {
+				t.Fatalf("multi-page page1 PTE=%#x copy_to_user: got %#x, want EFAULT (%#x)", pte, resTo.w9, uvmEfault)
+			}
+			if env.hasNonStackStore(resTo.stores) || !bytes.Equal(userPage0, userBefore) {
+				t.Fatalf("multi-page page1 PTE=%#x copy_to_user modified user memory on EFAULT", pte)
 			}
 		}
 	})
@@ -468,6 +643,125 @@ func TestUserMemoryValidation(t *testing.T) {
 			if env.hasNonStackStore(resTo.stores) || !bytes.Equal(env.f.m.memory[pid0Page2:pid0Page2+pageSize], uBefore) {
 				t.Fatalf("PID 1 copy_to_user wrote bytes on EFAULT")
 			}
+		}
+
+		// Positive isolation across PID 0, PID 1, and PID 2 at the same user VA (0x2000).
+		frame0 := pid0Page2
+		frame1 := env.allocFrame()
+		frame2 := env.allocFrame()
+		env.mapUserPage(1, 2, frame1)
+		env.mapUserPage(2, 2, frame2)
+
+		page0 := env.f.m.memory[frame0 : frame0+pageSize]
+		page1 := env.f.m.memory[frame1 : frame1+pageSize]
+		page2 := env.f.m.memory[frame2 : frame2+pageSize]
+
+		uvmFillSentinel(page0, 0x10)
+		uvmFillSentinel(page1, 0x20)
+		uvmFillSentinel(page2, 0x30)
+		uvmPutWord(page0, 0, 16)
+		uvmPutWord(page1, 0, 16)
+		uvmPutWord(page2, 0, 16)
+
+		payload0 := []byte("pid0-frame-0000!")
+		payload1 := []byte("pid1-frame-1111!")
+		payload2 := []byte("pid2-frame-2222!")
+		copy(page0[4:20], payload0)
+		copy(page1[4:20], payload1)
+		copy(page2[4:20], payload2)
+
+		// running_pid = 1 under normal UPTR and stale UPTR overrides (pid0PTPhys, fixtureKPTR).
+		env.setRunningPID(1)
+		for idx, uptrPtr := range []*uint32{nil, &pid0PTPhys, &staleKPTR} {
+			for _, mode := range []uint32{0, 1} {
+				if res := env.call("validate_user_buffer", 0x2000, mode, 0, uptrPtr); res.w9 != 0 {
+					t.Fatalf("PID 1 validate (case=%d mode=%d): got %#x, want 0", idx, mode, res.w9)
+				}
+			}
+
+			uvmFillSentinel(kSlice, 0x88)
+			if res := env.call("copy_from_user", 0x2000, env.kernelBufVA, 16, uptrPtr); res.w9 != 16 {
+				t.Fatalf("PID 1 copy_from_user (case=%d): got %#x, want 16", idx, res.w9)
+			}
+			wantRead := page1[4:20]
+			if !bytes.Equal(kSlice[:16], wantRead) {
+				t.Fatalf("PID 1 copy_from_user (case=%d) = %q, want %q", idx, kSlice[:16], wantRead)
+			}
+
+			frame0Snap := append([]byte(nil), page0...)
+			frame2Snap := append([]byte(nil), page2...)
+			writeData := []byte(fmt.Sprintf("pid1-write-000%d!", idx))
+			copy(kSlice[:16], writeData)
+			if res := env.call("copy_to_user", 0x2000, env.kernelBufVA, 16, uptrPtr); res.w9 != 16 {
+				t.Fatalf("PID 1 copy_to_user (case=%d): got %#x, want 16", idx, res.w9)
+			}
+			if !bytes.Equal(page1[4:20], writeData) {
+				t.Fatalf("PID 1 copy_to_user (case=%d) frame1 = %q, want %q", idx, page1[4:20], writeData)
+			}
+			if !bytes.Equal(page0, frame0Snap) {
+				t.Fatalf("PID 1 copy_to_user (case=%d) modified PID 0 frame0", idx)
+			}
+			if !bytes.Equal(page2, frame2Snap) {
+				t.Fatalf("PID 1 copy_to_user (case=%d) modified PID 2 frame2", idx)
+			}
+		}
+
+		// running_pid = 2 operates strictly on frame2 while frame0 and frame1 stay unchanged.
+		env.setRunningPID(2)
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0x2000, mode); res.w9 != 0 {
+				t.Fatalf("PID 2 validate mode=%d: got %#x, want 0", mode, res.w9)
+			}
+		}
+
+		uvmFillSentinel(kSlice, 0x99)
+		if res := env.copyFromUser(0x2000, env.kernelBufVA, 16); res.w9 != 16 {
+			t.Fatalf("PID 2 copy_from_user: got %#x, want 16", res.w9)
+		}
+		if !bytes.Equal(kSlice[:16], payload2) {
+			t.Fatalf("PID 2 copy_from_user = %q, want %q", kSlice[:16], payload2)
+		}
+
+		frame0Snap := append([]byte(nil), page0...)
+		frame1Snap := append([]byte(nil), page1...)
+		writeData2 := []byte("pid2-write-only!")
+		copy(kSlice[:16], writeData2)
+		if res := env.copyToUser(0x2000, env.kernelBufVA, 16); res.w9 != 16 {
+			t.Fatalf("PID 2 copy_to_user: got %#x, want 16", res.w9)
+		}
+		if !bytes.Equal(page2[4:20], writeData2) {
+			t.Fatalf("PID 2 copy_to_user frame2 = %q, want %q", page2[4:20], writeData2)
+		}
+		if !bytes.Equal(page0, frame0Snap) {
+			t.Fatalf("PID 2 copy_to_user modified PID 0 frame0")
+		}
+		if !bytes.Equal(page1, frame1Snap) {
+			t.Fatalf("PID 2 copy_to_user modified PID 1 frame1")
+		}
+
+		// Upper valid PID boundary: PID 255 passes < 256 and walks ptVA255; PID 256 is rejected before ptVA256.
+		ptPhys255 := uint32(PCBVectorStart) + 255*PCBStride + PCBPageTableOffset
+		env.f.mapKernel(ptPhys255)
+		env.f.put(ptPhys255, 0x00000005)
+		env.setRunningPID(255)
+		res255 := env.validate(0, 0)
+		if res255.w9 != uvmEfault {
+			t.Fatalf("PID 255 validate: got %#x, want EFAULT (%#x)", res255.w9, uvmEfault)
+		}
+		if !env.hasLoadAt(res255.loads, kernelBoundary+ptPhys255) {
+			t.Fatalf("PID 255 validate did not walk ptVA255 (%#x)", kernelBoundary+ptPhys255)
+		}
+
+		ptPhys256 := uint32(PCBVectorStart) + 256*PCBStride + PCBPageTableOffset
+		env.f.mapKernel(ptPhys256)
+		env.f.put(ptPhys256, 0x00000005)
+		env.setRunningPID(256)
+		res256 := env.validate(0, 0)
+		if res256.w9 != uvmEfault {
+			t.Fatalf("PID 256 validate: got %#x, want EFAULT (%#x)", res256.w9, uvmEfault)
+		}
+		if env.hasLoadAt(res256.loads, kernelBoundary+ptPhys256) {
+			t.Fatalf("PID 256 validate unexpectedly loaded ptVA256 (%#x)", kernelBoundary+ptPhys256)
 		}
 	})
 
@@ -573,6 +867,70 @@ func TestUserMemoryValidation(t *testing.T) {
 					t.Fatalf("copy_to_user count=%d modified sentinel page1[%#x]", count, i)
 				}
 			}
+		}
+
+		// Positive copy_from_user and copy_to_user ending at exact 0xC0000000: 0xBFFFFDFC + 4 + 512 == 0xC0000000.
+		userPageHigh := env.f.m.memory[frameHigh : frameHigh+pageSize]
+		uvmFillSentinel(userPageHigh, 0x55)
+		uvmPutWord(userPageHigh, 0xDFC, uvmMaxBuf)
+		highExpected := make([]byte, uvmMaxBuf)
+		for i := uint32(0); i < uvmMaxBuf; i++ {
+			b := byte((i*31 + 19) & 0xFF)
+			highExpected[i] = b
+			userPageHigh[0xE00+i] = b
+		}
+		uvmFillSentinel(kRegion, 0xEE)
+		highGuardBefore := append([]byte(nil), kRegion[:kGuardBefore]...)
+		highGuardAfter := append([]byte(nil), kRegion[kGuardBefore+uvmMaxBuf:]...)
+
+		if res := env.copyFromUser(0xBFFFFDFC, kDstVA, uvmMaxBuf); res.w9 != uvmMaxBuf {
+			t.Fatalf("0xBFFFFDFC copy_from_user count=512: got %#x, want %d", res.w9, uvmMaxBuf)
+		}
+		if !bytes.Equal(kDst[:uvmMaxBuf], highExpected) {
+			t.Fatalf("0xBFFFFDFC copy_from_user count=512: payload mismatch")
+		}
+		if !bytes.Equal(kRegion[:kGuardBefore], highGuardBefore) || !bytes.Equal(kRegion[kGuardBefore+uvmMaxBuf:], highGuardAfter) {
+			t.Fatalf("0xBFFFFDFC copy_from_user count=512: surrounding sentinel bytes modified")
+		}
+
+		uvmFillSentinel(userPageHigh, 0x66)
+		uvmPutWord(userPageHigh, 0xDFC, uvmMaxBuf)
+		for i := uint32(0); i < uvmMaxBuf; i++ {
+			kDst[i] = byte((i*41 + 23) & 0xFF)
+		}
+		highUserBefore := append([]byte(nil), userPageHigh[:0xE00]...)
+		if res := env.copyToUser(0xBFFFFDFC, kDstVA, uvmMaxBuf); res.w9 != uvmMaxBuf {
+			t.Fatalf("0xBFFFFDFC copy_to_user count=512: got %#x, want %d", res.w9, uvmMaxBuf)
+		}
+		if !bytes.Equal(userPageHigh[0xE00:0x1000], kDst[:uvmMaxBuf]) {
+			t.Fatalf("0xBFFFFDFC copy_to_user count=512: payload mismatch")
+		}
+		if !bytes.Equal(userPageHigh[:0xE00], highUserBefore) {
+			t.Fatalf("0xBFFFFDFC copy_to_user count=512: modified header or preceding sentinel bytes")
+		}
+
+		// Positive copy_from_user with 0 < count < header (header = 64, count = 13).
+		uvmFillSentinel(userPage1, 0x77)
+		uvmPutWord(userPage1, 0x400, 64)
+		partialWant := make([]byte, 13)
+		for i := uint32(0); i < 64; i++ {
+			b := byte((i*23 + 11) & 0xFF)
+			userPage1[0x404+i] = b
+			if i < 13 {
+				partialWant[i] = b
+			}
+		}
+		uvmFillSentinel(kRegion, 0xAA)
+		partialGuardBefore := append([]byte(nil), kRegion[:kGuardBefore]...)
+		partialTrailAfter := append([]byte(nil), kRegion[kGuardBefore+13:]...)
+		if res := env.copyFromUser(0x1400, kDstVA, 13); res.w9 != 13 {
+			t.Fatalf("partial copy_from_user (header=64 count=13): got %#x, want 13", res.w9)
+		}
+		if !bytes.Equal(kDst[:13], partialWant) {
+			t.Fatalf("partial copy_from_user (header=64 count=13): payload mismatch")
+		}
+		if !bytes.Equal(kRegion[:kGuardBefore], partialGuardBefore) || !bytes.Equal(kRegion[kGuardBefore+13:], partialTrailAfter) {
+			t.Fatalf("partial copy_from_user (header=64 count=13): trailing sentinel bytes modified")
 		}
 
 		// Negative copy_from_user and copy_to_user cases: 0 bytes modified on error.
