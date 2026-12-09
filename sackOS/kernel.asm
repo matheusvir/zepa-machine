@@ -3280,3 +3280,340 @@ event_publish:
   event_publish_busy:
     MV W9, #6
     JMPR W8
+
+; ---------------------------------------------------------------------------
+; validate_user_buffer(buffer, mode)
+;
+; Validates a length-prefixed user console buffer (+0 capacity/length word,
+; +4 payload) against the running PCB's page table (never KPTR).
+; Note: ZEPA PTEs expose only valid bit 20 (no write-protect bit), so valid
+; user pages are both readable and writable; W6 (mode) is ignored at runtime
+; (any value is accepted) and kept in the signature for syscall clarity.
+;
+; Validation order:
+;   1. buffer 4-byte aligned                    -> EINVAL (-1)
+;   2. buffer < 0xC0000000 (user space)         -> EFAULT (-2)
+;   3. running_pid < 256 & header page bit 20   -> EFAULT (-2)
+;   4. header value <= MAX_XFER (512)           -> EINVAL (-1)
+;   5. value == 0                               -> 0 (no payload pages touched)
+;   6. end = buffer + 4 + value: no wrap, <= 0xC0000000 -> EFAULT (-2)
+;   7. every 4 KiB page in [buffer, end) valid  -> EFAULT (-2)
+;
+; In:  W7 = buffer (user virtual address)
+;      W6 = mode (0 = read, 1 = write)
+;      W8 = kernel continuation, returned to with JMPR W8
+;      SP = mapped kernel stack (descending), at least 32 free bytes below it
+; Out: W9 = 0 valid, -1 EINVAL, -2 EFAULT
+; Preserves W0-W4, W8, K0, K1, UPTR, KPTR, SP, exception registers and
+; non-comparison SR bits. Clobbers W5, W6, W7, W9 and comparison flags.
+;
+; Stack frame after prologue (32 bytes):
+;   SP+0  UPTR, SP+4  K1, SP+8  K0, SP+12 W4,
+;   SP+16 W3,   SP+20 W2, SP+24 W1, SP+28 W0
+; ---------------------------------------------------------------------------
+validate_user_buffer:
+  MV W9, #4
+  SUB SP, SP, W9
+  STORE W0, SP
+  SUB SP, SP, W9
+  STORE W1, SP
+  SUB SP, SP, W9
+  STORE W2, SP
+  SUB SP, SP, W9
+  STORE W3, SP
+  SUB SP, SP, W9
+  STORE W4, SP
+  SUB SP, SP, W9
+  STORE K0, SP
+  SUB SP, SP, W9
+  STORE K1, SP
+  SUB SP, SP, W9
+  STORE UPTR, SP
+
+  MV K0, #0xC000
+  MV W9, #16
+  SHL K0, K0, W9          ; K0 = 0xC0000000 (kernel boundary)
+
+  ; 1. 4-byte alignment check -> EINVAL (-1)
+  MV W9, #3
+  AND W0, W7, W9
+  MV W9, #0
+  CMP W0, W9
+  BEQ #2
+  JUMP vub_einval
+
+  ; 2. User-space start check (buffer < 0xC0000000) -> EFAULT (-2)
+  CMP W7, K0
+  BLT #2
+  JUMP vub_efault
+
+  ; 3. Locate running PCB's page table (never KPTR)
+  MV W0, #0x4010
+  ADD W0, K0, W0          ; W0 = 0xC0004010 (&running_pid)
+  LOAD W0, W0             ; W0 = running_pid
+  MV W9, #256
+  CMP W0, W9
+  BLT #2
+  JUMP vub_efault
+
+  MV W1, #0x30
+  MV W9, #16
+  SHL W1, W1, W9
+  MV W9, #0x50
+  ADD W1, W1, W9          ; W1 = PCBStride (0x300050)
+  MUL W0, W0, W1          ; W0 = running_pid * PCBStride
+  MV W9, #0x4024
+  ADD W0, W0, W9          ; W0 = pcb_v[running_pid] physical
+  MV W9, #80
+  ADD W0, W0, W9          ; W0 = pt_phys (PCB + 80)
+  ADD W1, W0, K0          ; W1 = pt_va (kernel virtual)
+
+  ; 4. Header page PTE valid bit (bit 20 = 0x00100000)
+  MV K1, #1
+  MV W9, #20
+  SHL K1, K1, W9          ; K1 = 0x00100000
+
+  MV W9, #-12
+  SHL W2, W7, W9          ; W2 = first_page = buffer >> 12
+  MV W9, #2
+  SHL W3, W2, W9          ; W3 = first_page * 4
+  ADD W3, W1, W3          ; W3 = pt_va + first_page * 4
+  LOAD W3, W3
+  AND W3, W3, K1
+  CMP W3, K1
+  BEQ #2
+  JUMP vub_efault
+
+  ; 5. Read header word via running PCB's UPTR and check MAX_XFER (512)
+  MV UPTR, #0
+  ADD UPTR, W0, UPTR      ; UPTR = pt_phys
+  LOAD W3, W7             ; W3 = capacity/length at buffer + 0
+  MV W9, #512
+  CMP W3, W9
+  BGT vub_einval
+
+  ; 6. Zero-length buffers touch no payload page beyond the header
+  MV W9, #0
+  CMP W3, W9
+  BEQ vub_ok
+
+  ; 7. Compute end = buffer + 4 + value; reject 32-bit wrap or end > 0xC0000000
+  MV W9, #4
+  ADD W4, W7, W9          ; W4 = buffer + 4
+  CMP W4, W7
+  BLT vub_efault
+  ADD W5, W4, W3          ; W5 = end
+  CMP W5, W4
+  BLT vub_efault
+  CMP W5, K0
+  BGT vub_efault
+
+  ; 8. Check every remaining 4 KiB page spanned by [buffer, end)
+  MV W9, #1
+  SUB W5, W5, W9          ; W5 = end - 1
+  MV W9, #-12
+  SHL W5, W5, W9          ; W5 = last_page = (end - 1) >> 12
+  MV W9, #1
+  ADD W2, W2, W9          ; first_page already checked in step 4
+  vub_page_loop:
+    CMP W2, W5
+    BGT vub_ok
+    MV W9, #2
+    SHL W3, W2, W9
+    ADD W3, W1, W3
+    LOAD W3, W3
+    AND W3, W3, K1
+    CMP W3, K1
+    BEQ #2
+    JUMP vub_efault
+    MV W9, #1
+    ADD W2, W2, W9
+    JUMP vub_page_loop
+
+  vub_ok:
+    MV W9, #0
+    JUMP vub_epilogue
+  vub_einval:
+    MV W9, #-1
+    JUMP vub_epilogue
+  vub_efault:
+    MV W9, #-2
+  vub_epilogue:
+    MV W5, #4
+    LOAD UPTR, SP
+    ADD SP, SP, W5
+    LOAD K1, SP
+    ADD SP, SP, W5
+    LOAD K0, SP
+    ADD SP, SP, W5
+    LOAD W4, SP
+    ADD SP, SP, W5
+    LOAD W3, SP
+    ADD SP, SP, W5
+    LOAD W2, SP
+    ADD SP, SP, W5
+    LOAD W1, SP
+    ADD SP, SP, W5
+    LOAD W0, SP
+    ADD SP, SP, W5
+    JMPR W8
+
+; ---------------------------------------------------------------------------
+; copy_to_user(user_buffer, kernel_src, count)
+; copy_from_user(user_buffer, kernel_dst, count)
+;
+; Re-validates user_buffer via validate_user_buffer, enforces count <= header
+; capacity/length (<= MAX_XFER 512), and copies count bytes between +4 and
+; the kernel buffer using the running PCB's page table (zero bytes on error).
+; copy_to_user never modifies the +0 header word (callers such as F1-06 own
+; updating +0 with the byte count).
+;
+; In:  W7 = user_buffer (user VA pointing to +0 header word)
+;      W6 = kernel_src (copy_to_user) or kernel_dst (copy_from_user); trusted
+;           kernel-VA precondition (must be mapped for at least count bytes,
+;           not validated by these helpers)
+;      W5 = count (bytes requested)
+;      W8 = kernel continuation, returned to with JMPR W8
+;      SP = mapped kernel stack (descending), at least 68 free bytes below it
+; Out: W9 = count (>= 0) on success, -1 EINVAL, -2 EFAULT
+; Preserves W0-W4, W8, K0, K1, UPTR, KPTR, SP, exception registers and
+; non-comparison SR bits. Clobbers W5, W6, W7, W9 and comparison flags.
+;
+; Stack frame after prologue (36 bytes):
+;   SP+0  UPTR, SP+4  K1, SP+8  K0, SP+12 W8, SP+16 W4,
+;   SP+20 W3,   SP+24 W2, SP+28 W1, SP+32 W0
+; ---------------------------------------------------------------------------
+copy_to_user:
+  MV W9, #4
+  SUB SP, SP, W9
+  STORE W0, SP
+  MV W0, #0               ; mode = 0 (read syscall: kernel_src -> user_buffer)
+  JUMP ucopy_prologue
+
+copy_from_user:
+  MV W9, #4
+  SUB SP, SP, W9
+  STORE W0, SP
+  MV W0, #1               ; mode = 1 (write syscall: user_buffer -> kernel_dst)
+
+ucopy_prologue:
+  SUB SP, SP, W9
+  STORE W1, SP
+  SUB SP, SP, W9
+  STORE W2, SP
+  SUB SP, SP, W9
+  STORE W3, SP
+  SUB SP, SP, W9
+  STORE W4, SP
+  SUB SP, SP, W9
+  STORE W8, SP
+  SUB SP, SP, W9
+  STORE K0, SP
+  SUB SP, SP, W9
+  STORE K1, SP
+  SUB SP, SP, W9
+  STORE UPTR, SP
+
+  MV W1, #0
+  ADD W1, W7, W1          ; W1 = user_buffer
+  MV W2, #0
+  ADD W2, W6, W2          ; W2 = kernel_buf
+  MV W3, #0
+  ADD W3, W5, W3          ; W3 = count
+
+  ; Validate user_buffer first (mode = dir: 0 read, 1 write)
+  MV W6, #0
+  ADD W6, W0, W6
+  MV W9, #4
+  ADD W8, PC, W9
+  JUMP validate_user_buffer
+
+  MV W4, #0
+  CMP W9, W4
+  BEQ #2
+  JUMP ucopy_epilogue     ; preserve -1 / -2 and copy 0 bytes
+
+  ; Re-bind UPTR to running PCB's page table (never trust caller's UPTR)
+  MV K0, #0xC000
+  MV W9, #16
+  SHL K0, K0, W9          ; K0 = 0xC0000000
+  MV W4, #0x4010
+  ADD W4, K0, W4          ; W4 = 0xC0004010 (&running_pid)
+  LOAD W4, W4             ; W4 = running_pid (validated < 256)
+  MV W9, #0x30
+  MV K1, #16
+  SHL W9, W9, K1
+  MV K1, #0x50
+  ADD W9, W9, K1          ; W9 = PCBStride (0x300050)
+  MUL W4, W4, W9
+  MV W9, #0x4024
+  ADD W4, W4, W9
+  MV W9, #80
+  ADD W4, W4, W9          ; W4 = pt_phys (PCB + 80)
+  MV UPTR, #0
+  ADD UPTR, W4, UPTR
+
+  ; Enforce count <= validated header value (<= MAX_XFER)
+  LOAD W4, W1
+  CMP W3, W4
+  BGT ucopy_einval
+
+  MV W9, #0
+  CMP W3, W9
+  BEQ ucopy_done
+
+  ; Unified copy loop: W1 = src, W2 = dst, W5 = remaining, W9 = 1, W7 = 0
+  MV W9, #4
+  ADD W1, W1, W9          ; W1 = user_buffer + 4
+  MV W9, #1
+  CMP W0, W9
+  BEQ ucopy_dir_ready
+  MV W6, #0
+  ADD W6, W1, W6
+  MV W1, #0
+  ADD W1, W2, W1
+  MV W2, #0
+  ADD W2, W6, W2
+
+  ucopy_dir_ready:
+    MV W5, #0
+    ADD W5, W3, W5
+    MV W7, #0
+  ucopy_loop:
+    LDB W6, W1
+    STRB W6, W2
+    ADD W1, W1, W9
+    ADD W2, W2, W9
+    SUB W5, W5, W9
+    CMP W5, W7
+    BGT ucopy_loop
+
+  ucopy_done:
+    MV W9, #0
+    ADD W9, W3, W9
+    JUMP ucopy_epilogue
+
+  ucopy_einval:
+    MV W9, #-1
+
+  ucopy_epilogue:
+    MV W5, #4
+    LOAD UPTR, SP
+    ADD SP, SP, W5
+    LOAD K1, SP
+    ADD SP, SP, W5
+    LOAD K0, SP
+    ADD SP, SP, W5
+    LOAD W8, SP
+    ADD SP, SP, W5
+    LOAD W4, SP
+    ADD SP, SP, W5
+    LOAD W3, SP
+    ADD SP, SP, W5
+    LOAD W2, SP
+    ADD SP, SP, W5
+    LOAD W1, SP
+    ADD SP, SP, W5
+    LOAD W0, SP
+    ADD SP, SP, W5
+    JMPR W8
