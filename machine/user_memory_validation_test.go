@@ -15,9 +15,10 @@ const (
 )
 
 type uvmCallResult struct {
-	w9     uint32
-	loads  []asmAccessEvent
-	stores []asmAccessEvent
+	w9        uint32
+	loads     []asmAccessEvent
+	stores    []asmAccessEvent
+	peakStack uint32
 }
 
 type uvmEnv struct {
@@ -110,6 +111,7 @@ func (e *uvmEnv) call(label string, w7Val, w6Val, w5Val uint32, uptrOverride *ui
 	r[pc] = kernelBoundary + e.f.labels[label]
 
 	var res uvmCallResult
+	minSP := e.stackTop
 	s := e.f.runner("PC escaped kernel")
 	s.onLoad = append(s.onLoad, func(ev asmAccessEvent) {
 		res.loads = append(res.loads, ev)
@@ -118,6 +120,9 @@ func (e *uvmEnv) call(label string, w7Val, w6Val, w5Val uint32, uptrOverride *ui
 		res.stores = append(res.stores, ev)
 	})
 	s.onStep = append(s.onStep, func(_ Instruction, _ uint32) {
+		if m.registers[sp] < minSP {
+			minSP = m.registers[sp]
+		}
 		if m.registers[pc] == excPC || m.registers[ecr] != saved[ecr] {
 			s.fail(fmt.Sprintf("%s raised unexpected exception (PC=%#x ECR=%d)", label, m.registers[pc], m.registers[ecr]))
 		}
@@ -129,6 +134,20 @@ func (e *uvmEnv) call(label string, w7Val, w6Val, w5Val uint32, uptrOverride *ui
 
 	assertPreserved(e.t, e.f, saved)
 	res.w9 = m.registers[w9]
+	res.peakStack = e.stackTop - minSP
+
+	var stackBudget uint32
+	switch label {
+	case "validate_user_buffer":
+		stackBudget = 32
+	case "copy_from_user", "copy_to_user":
+		stackBudget = 68
+	default:
+		e.t.Fatalf("unexpected uvm call label %q", label)
+	}
+	if res.peakStack > stackBudget {
+		e.t.Fatalf("%s peak stack = %d bytes, want <= %d", label, res.peakStack, stackBudget)
+	}
 	return res
 }
 
@@ -321,8 +340,10 @@ func TestUserMemoryValidation(t *testing.T) {
 
 		// 1 byte past 0xC0000000: 0xBFFFFE00 + 4 + 509 == 0xC0000001
 		uvmPutWord(env.f.m.memory[frameHigh:frameHigh+pageSize], 0xE00, 509)
-		if res := env.validate(0xBFFFFE00, 0); res.w9 != uvmEfault {
-			t.Fatalf("0xBFFFFE00+509: got %#x, want EFAULT (%#x)", res.w9, uvmEfault)
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0xBFFFFE00, mode); res.w9 != uvmEfault {
+				t.Fatalf("0xBFFFFE00+509 mode=%d: got %#x, want EFAULT (%#x)", mode, res.w9, uvmEfault)
+			}
 		}
 
 		// 1 byte past 0xC0000000 from last word of user space: 0xBFFFFFFC + 4 + 1 == 0xC0000001
@@ -335,21 +356,27 @@ func TestUserMemoryValidation(t *testing.T) {
 
 		// 0xBFFFFF00 + 4 + 512 == 0xC0000104
 		uvmPutWord(env.f.m.memory[frameHigh:frameHigh+pageSize], 0xF00, 512)
-		if res := env.validate(0xBFFFFF00, 1); res.w9 != uvmEfault {
-			t.Fatalf("0xBFFFFF00+512: got %#x, want EFAULT (%#x)", res.w9, uvmEfault)
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0xBFFFFF00, mode); res.w9 != uvmEfault {
+				t.Fatalf("0xBFFFFF00+512 mode=%d: got %#x, want EFAULT (%#x)", mode, res.w9, uvmEfault)
+			}
 		}
 
 		// Defensive 32-bit wrap case (caught at kernel boundary check before step 7)
-		if res := env.validate(0xFFFFFFFC, 0); res.w9 != uvmEfault {
-			t.Fatalf("0xFFFFFFFC: got %#x, want EFAULT (%#x)", res.w9, uvmEfault)
+		for _, mode := range []uint32{0, 1} {
+			if res := env.validate(0xFFFFFFFC, mode); res.w9 != uvmEfault {
+				t.Fatalf("0xFFFFFFFC mode=%d: got %#x, want EFAULT (%#x)", mode, res.w9, uvmEfault)
+			}
 		}
 
 		// Invalid running_pid values must return EFAULT (-2) even when user buffer is valid.
 		uvmPutWord(env.f.m.memory[frame1:frame1+pageSize], 0, 8)
 		for _, badPID := range []uint32{256, ^uint32(0)} {
 			env.setRunningPID(badPID)
-			if res := env.validate(0x1000, 0); res.w9 != uvmEfault {
-				t.Fatalf("running_pid=%#x: got %#x, want EFAULT (%#x)", badPID, res.w9, uvmEfault)
+			for _, mode := range []uint32{0, 1} {
+				if res := env.validate(0x1000, mode); res.w9 != uvmEfault {
+					t.Fatalf("running_pid=%#x mode=%d: got %#x, want EFAULT (%#x)", badPID, mode, res.w9, uvmEfault)
+				}
 			}
 		}
 	})
@@ -476,7 +503,7 @@ func TestUserMemoryValidation(t *testing.T) {
 		kDstVA := env.kernelBufVA + 16
 		userPage0 := env.f.m.memory[frame0 : frame0+pageSize]
 
-		invalidPTEs := []uint32{0x00000005, 0x000FFFFF}
+		invalidPTEs := []uint32{0x00000005, 0x000FFFFF, 0xFFEFFFFF}
 
 		// Header page PTE has non-zero frame bits with valid bit 20 cleared.
 		for _, pte := range invalidPTEs {
@@ -933,17 +960,80 @@ func TestUserMemoryValidation(t *testing.T) {
 			t.Fatalf("partial copy_from_user (header=64 count=13): trailing sentinel bytes modified")
 		}
 
+		// Positive copy_from_user and copy_to_user at buffer = 0 (mapped page 0).
+		for _, count := range []uint32{0, 1, 16, uvmMaxBuf} {
+			uvmFillSentinel(userPage0, 0x19)
+			uvmPutWord(userPage0, 0, count)
+			expected := make([]byte, count)
+			for i := uint32(0); i < count; i++ {
+				b := byte((i*13 + count + 5) & 0xFF)
+				expected[i] = b
+				userPage0[4+i] = b
+			}
+			uvmFillSentinel(kRegion, 0xE1)
+			guardBeforeSnap := append([]byte(nil), kRegion[:kGuardBefore]...)
+			afterSnap := append([]byte(nil), kRegion[kGuardBefore+count:]...)
+
+			resFrom := env.copyFromUser(0, kDstVA, count)
+			if resFrom.w9 != count {
+				t.Fatalf("buffer=0 copy_from_user count=%d: got %#x, want %d", count, resFrom.w9, count)
+			}
+			if !bytes.Equal(kDst[:count], expected) {
+				t.Fatalf("buffer=0 copy_from_user count=%d: payload mismatch", count)
+			}
+			if !bytes.Equal(kRegion[:kGuardBefore], guardBeforeSnap) || !bytes.Equal(kRegion[kGuardBefore+count:], afterSnap) {
+				t.Fatalf("buffer=0 copy_from_user count=%d: surrounding sentinel bytes modified", count)
+			}
+
+			uvmFillSentinel(userPage0, 0x29)
+			uvmPutWord(userPage0, 0, uvmMaxBuf)
+			uvmFillSentinel(kRegion, 0xE2)
+			for i := uint32(0); i < count; i++ {
+				kDst[i] = byte((i*37 + count + 9) & 0xFF)
+			}
+			user0Before := append([]byte(nil), userPage0...)
+
+			resTo := env.copyToUser(0, kDstVA, count)
+			if resTo.w9 != count {
+				t.Fatalf("buffer=0 copy_to_user count=%d: got %#x, want %d", count, resTo.w9, count)
+			}
+			if gotHdr := binary.LittleEndian.Uint32(userPage0[:4]); gotHdr != uvmMaxBuf {
+				t.Fatalf("buffer=0 copy_to_user count=%d modified +0 header: got %d, want %d", count, gotHdr, uvmMaxBuf)
+			}
+			if !bytes.Equal(userPage0[4:4+count], kDst[:count]) {
+				t.Fatalf("buffer=0 copy_to_user count=%d: payload mismatch", count)
+			}
+			if !bytes.Equal(userPage0[4+count:], user0Before[4+count:]) {
+				t.Fatalf("buffer=0 copy_to_user count=%d: trailing sentinel bytes modified", count)
+			}
+		}
+
 		// Negative copy_from_user and copy_to_user cases: 0 bytes modified on error.
+		pid0Page2 := env.allocFrame()
+		userPage2 := env.f.m.memory[pid0Page2 : pid0Page2+pageSize]
+		uvmFillSentinel(userPage2, 0x88)
+
 		uvmPutWord(userPage1, 0, 16)
 		uvmPutWord(userPage1, 0x100, 513)
 		uvmPutWord(userPage1, 0x200, 0)
 		uvmPutWord(userPage1, 0x300, 512)
-		uvmPutWord(env.f.m.memory[frameHigh:frameHigh+pageSize], 0xF00, 512)
-		env.unmapUserPage(0, 2) // ensure page 2 unmapped for unmapped-middle & cross-process
+		uvmPutWord(userPageHigh, 0xF00, 512)
+		env.unmapUserPage(0, 2)
+
+		targetFrames := []struct {
+			name string
+			data []byte
+		}{
+			{"page0", userPage0},
+			{"page1", userPage1},
+			{"pageHigh", userPageHigh},
+			{"pid0Page2", userPage2},
+		}
 
 		type negCase struct {
 			name    string
 			setup   func()
+			cleanup func()
 			userBuf uint32
 			count   uint32
 			want    uint32
@@ -998,6 +1088,54 @@ func TestUserMemoryValidation(t *testing.T) {
 				want:    uvmEfault,
 			},
 			{
+				name: "buffer-0-unmapped",
+				setup: func() {
+					env.unmapUserPage(0, 0)
+				},
+				cleanup: func() {
+					env.mapUserPage(0, 0, frame0)
+				},
+				userBuf: 0,
+				count:   16,
+				want:    uvmEfault,
+			},
+			{
+				name: "buffer-0-unmapped-count-0",
+				setup: func() {
+					env.unmapUserPage(0, 0)
+				},
+				cleanup: func() {
+					env.mapUserPage(0, 0, frame0)
+				},
+				userBuf: 0,
+				count:   0,
+				want:    uvmEfault,
+			},
+			{
+				name:    "kernel-0xC0000000",
+				userBuf: 0xC0000000,
+				count:   4,
+				want:    uvmEfault,
+			},
+			{
+				name:    "kernel-0xC0004000",
+				userBuf: 0xC0004000,
+				count:   4,
+				want:    uvmEfault,
+			},
+			{
+				name:    "kernel-0xFFFFF000",
+				userBuf: 0xFFFFF000,
+				count:   4,
+				want:    uvmEfault,
+			},
+			{
+				name:    "wrap-0xFFFFFFFC",
+				userBuf: 0xFFFFFFFC,
+				count:   4,
+				want:    uvmEfault,
+			},
+			{
 				name:    "overflow-0xBFFFFF00+512",
 				userBuf: 0xBFFFFF00,
 				count:   512,
@@ -1006,6 +1144,7 @@ func TestUserMemoryValidation(t *testing.T) {
 			{
 				name: "unmapped-middle",
 				setup: func() {
+					env.unmapUserPage(0, 2)
 					uvmPutWord(userPage1, 0xF00, 512)
 				},
 				userBuf: 0x1F00, // page 1 mapped, page 2 unmapped
@@ -1015,11 +1154,13 @@ func TestUserMemoryValidation(t *testing.T) {
 			{
 				name: "cross-process",
 				setup: func() {
-					pid0Page2 := env.allocFrame()
 					env.mapUserPage(0, 2, pid0Page2)
-					uvmPutWord(env.f.m.memory[pid0Page2:pid0Page2+pageSize], 0, 16)
+					uvmPutWord(userPage2, 0, 16)
 					env.unmapUserPage(1, 2)
 					env.setRunningPID(1)
+				},
+				cleanup: func() {
+					env.unmapUserPage(0, 2)
 				},
 				userBuf: 0x2000,
 				count:   8,
@@ -1043,14 +1184,25 @@ func TestUserMemoryValidation(t *testing.T) {
 				t.Fatalf("%s copy_from_user modified destination on error", tc.name)
 			}
 
-			u0Before := append([]byte(nil), userPage0...)
-			u1Before := append([]byte(nil), userPage1...)
+			frameSnaps := make([][]byte, len(targetFrames))
+			for i, tf := range targetFrames {
+				frameSnaps[i] = append([]byte(nil), tf.data...)
+			}
 			resTo := env.copyToUser(tc.userBuf, kDstVA, tc.count)
 			if resTo.w9 != tc.want {
 				t.Fatalf("%s copy_to_user: got %#x, want %#x", tc.name, resTo.w9, tc.want)
 			}
-			if env.hasNonStackStore(resTo.stores) || !bytes.Equal(userPage0, u0Before) || !bytes.Equal(userPage1, u1Before) {
-				t.Fatalf("%s copy_to_user modified user memory on error", tc.name)
+			if env.hasNonStackStore(resTo.stores) {
+				t.Fatalf("%s copy_to_user performed non-stack store on error", tc.name)
+			}
+			for i, tf := range targetFrames {
+				if !bytes.Equal(tf.data, frameSnaps[i]) {
+					t.Fatalf("%s copy_to_user modified %s on error", tc.name, tf.name)
+				}
+			}
+
+			if tc.cleanup != nil {
+				tc.cleanup()
 			}
 		}
 	})

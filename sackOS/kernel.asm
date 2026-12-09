@@ -3287,8 +3287,8 @@ event_publish:
 ; Validates a length-prefixed user console buffer (+0 capacity/length word,
 ; +4 payload) against the running PCB's page table (never KPTR).
 ; Note: ZEPA PTEs expose only valid bit 20 (no write-protect bit), so valid
-; user pages are both readable and writable; mode is accepted for ABI clarity
-; without enforcing an artificial read/write distinction.
+; user pages are both readable and writable; W6 (mode) is ignored at runtime
+; (any value is accepted) and kept in the signature for syscall clarity.
 ;
 ; Validation order:
 ;   1. buffer 4-byte aligned                    -> EINVAL (-1)
@@ -3465,9 +3465,13 @@ validate_user_buffer:
 ; Re-validates user_buffer via validate_user_buffer, enforces count <= header
 ; capacity/length (<= MAX_XFER 512), and copies count bytes between +4 and
 ; the kernel buffer using the running PCB's page table (zero bytes on error).
+; copy_to_user never modifies the +0 header word (callers such as F1-06 own
+; updating +0 with the byte count).
 ;
 ; In:  W7 = user_buffer (user VA pointing to +0 header word)
-;      W6 = kernel_src (copy_to_user) or kernel_dst (copy_from_user)
+;      W6 = kernel_src (copy_to_user) or kernel_dst (copy_from_user); trusted
+;           kernel-VA precondition (must be mapped for at least count bytes,
+;           not validated by these helpers)
 ;      W5 = count (bytes requested)
 ;      W8 = kernel continuation, returned to with JMPR W8
 ;      SP = mapped kernel stack (descending), at least 68 free bytes below it
