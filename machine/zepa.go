@@ -152,6 +152,7 @@ type Machine struct {
 	mu                   sync.RWMutex
 	pendingKill          pendingControl
 	pendingInput         pendingControl
+	control              controlState // F2-13 FIFO and result store; lock mu before control.mu
 	debugFlag            bool
 	instructionsExecuted uint64
 	totalCycles          uint64
@@ -602,7 +603,11 @@ func (m *Machine) Boot() {
 		}
 
 		m.mu.Lock()
-		if m.executeInstructionLocked() && m.isInterruptEnabled() {
+		executed := m.executeInstructionLocked()
+		// Store any result or event this instruction published before the
+		// next instruction can publish again (F2-13).
+		m.captureControlLocked()
+		if executed && m.isInterruptEnabled() {
 			clockCounter++
 			if clockCounter%TIMER_INTERVAL == 0 {
 				m.exception(clockInt)
