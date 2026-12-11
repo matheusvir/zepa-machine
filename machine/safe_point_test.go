@@ -126,7 +126,7 @@ func TestControlRequestDuringBootstrapLeavesRAMUntouched(t *testing.T) {
 
 func TestControlWakeAtStoppedSafePointDoesNotConsumeStep(t *testing.T) {
 	m := newSafePointMachine(t, true, srInterruptEnabled)
-	go m.Boot()
+	bootForTest(t, m)
 
 	if err := m.RequestKill(5); err != nil {
 		t.Fatalf("RequestKill: %v", err)
@@ -158,7 +158,7 @@ func TestControlStaysPendingInStoppedHandlerUntilMRET(t *testing.T) {
 	m.registers[pc] = safePointHandlerAddr
 	m.registers[epc] = 0
 	m.registers[esr] = srInterruptEnabled
-	go m.Boot()
+	bootForTest(t, m)
 
 	if err := m.RequestKill(9); err != nil {
 		t.Fatalf("RequestKill: %v", err)
@@ -303,7 +303,7 @@ func TestGetRegistersReturnsDetachedCopy(t *testing.T) {
 
 func TestConcurrentStepsControlAndSnapshots(t *testing.T) {
 	m := newSafePointMachine(t, true, srInterruptEnabled)
-	go m.Boot()
+	bootForTest(t, m)
 
 	stop := make(chan struct{})
 	done := make(chan struct{}, 2)
