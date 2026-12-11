@@ -840,6 +840,15 @@ syscall_int:
     CMP W9, W1
     BEQ rele
 
+    MV W1, #6
+    CMP W9, W1
+    BEQ console_read_handler
+
+    MV W1, #7
+    CMP W9, W1
+    BEQ console_write_handler
+
+syscall_invalid_return:
     ; Invalid Syscall: pcb_v[running_pid].w9 = -1
     MV W0, #0x30
     MV W1, #16
@@ -864,6 +873,14 @@ syscall_int:
     STORE W3, W0                ; pcb_v[running_pid].w9 = -1
 
     JUMP schedule
+
+console_read_handler:
+    ; TODO(F1-06): implement console input; this hook returns -1 for now.
+    JUMP syscall_invalid_return
+
+console_write_handler:
+    ; TODO(F1-07): implement console output; this hook returns -1 for now.
+    JUMP syscall_invalid_return
 
 
 
