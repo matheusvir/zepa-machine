@@ -3313,6 +3313,9 @@ con_in_flags:
 ;      first LF (0x0A), which is copied and counted. CON_IN_TAIL advances by
 ;      W9 with one store, after the last byte is copied; when W9 = 0 (max 0
 ;      or empty ring) nothing is stored. W7 ends one past the last byte copied.
+;      Counters claiming more than 1024 pending bytes (a tail moved past head
+;      is corruption) read as empty: nothing is copied and CON_IN_TAIL is
+;      unchanged, so the kernel never replays stale ring bytes.
 ; The caller guarantees [dst, dst + max) is mapped and writable: the kernel
 ; has no nested exception handling. CON_IN_HEAD is read once, so bytes the
 ; TUI publishes during the call are left for the next one.
@@ -3341,6 +3344,10 @@ con_in_pop:
   LOAD W2, W5             ; W2 = cursor = CON_IN_TAIL
   MV W5, #0
   ADD W3, W2, W5          ; W3 = CON_IN_TAIL on entry
+  SUB W9, W1, W2          ; W9 = pending
+  MV W5, #0x400
+  CMP W9, W5
+  BGT con_in_pop_done     ; corrupt counters read as empty
   MV W5, #0x10
   ADD W0, W0, W5          ; W0 = CON_IN_BUF
 
