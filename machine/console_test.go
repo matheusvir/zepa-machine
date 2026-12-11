@@ -268,6 +268,27 @@ func TestConsoleTransport(t *testing.T) {
 		}
 	})
 
+	t.Run("repeated EOF is a no-op", func(t *testing.T) {
+		m := newConsoleMachine(t)
+		mustEnqueue(t, m, []byte("last\n"))
+		m.SetConsoleEOF()
+		m.SetConsoleEOF()
+
+		// The bit is already published, so the guest sees one EOF edge and the
+		// pending bytes are neither consumed nor re-published.
+		if got := consoleWord(m, CON_IN_FLAGS); got != ConsoleInData|ConsoleInEOF {
+			t.Fatalf("CON_IN_FLAGS = %#x after two EOFs, want DATA|EOF", got)
+		}
+		if got := consoleWord(m, CON_IN_HEAD) - consoleWord(m, CON_IN_TAIL); got != 5 {
+			t.Fatalf("pending = %d after two EOFs, want 5", got)
+		}
+		// A further enqueue still reopens the stream exactly once.
+		mustEnqueue(t, m, []byte("\n"))
+		if got := consoleWord(m, CON_IN_FLAGS); got != ConsoleInData {
+			t.Fatalf("CON_IN_FLAGS = %#x after enqueue, want DATA", got)
+		}
+	})
+
 	t.Run("drain of an empty ring returns nil", func(t *testing.T) {
 		m := newConsoleMachine(t)
 		if got := m.DrainConsoleOutput(); got != nil {
@@ -346,15 +367,35 @@ func TestConsoleTransport(t *testing.T) {
 		}
 	})
 
-	t.Run("drain leaves inconsistent counters untouched", func(t *testing.T) {
+	t.Run("drain resyncs a corrupt tail instead of wedging", func(t *testing.T) {
 		m := newConsoleMachine(t)
 		setConsoleWord(m, CON_OUT_HEAD, 5)
 		setConsoleWord(m, CON_OUT_TAIL, 6)
 		if got := m.DrainConsoleOutput(); got != nil {
 			t.Fatalf("DrainConsoleOutput() = %v, want nil", got)
 		}
-		if got := consoleWord(m, CON_OUT_TAIL); got != 6 {
-			t.Fatalf("CON_OUT_TAIL = %d, want 6 unchanged", got)
+		if got := consoleWord(m, CON_OUT_TAIL); got != 5 {
+			t.Fatalf("CON_OUT_TAIL = %d, want resync to head 5", got)
+		}
+		// The recovered ring accepts new output again.
+		fillConsoleOutput(m, []byte("ok\n"))
+		if got := m.DrainConsoleOutput(); !bytes.Equal(got, []byte("ok\n")) {
+			t.Fatalf("DrainConsoleOutput() = %q after resync, want %q", got, "ok\n")
+		}
+	})
+
+	t.Run("drain also recovers when the tail lags more than one ring", func(t *testing.T) {
+		m := newConsoleMachine(t)
+		setConsoleWord(m, CON_OUT_HEAD, 10)
+		setConsoleWord(m, CON_OUT_TAIL, 10-ConsoleRingBytes-1)
+		if got := m.DrainConsoleOutput(); got != nil {
+			t.Fatalf("DrainConsoleOutput() = %v, want nil", got)
+		}
+		if got := consoleWord(m, CON_OUT_TAIL); got != 10 {
+			t.Fatalf("CON_OUT_TAIL = %d, want resync to head 10", got)
+		}
+		if got := m.DrainConsoleOutput(); got != nil {
+			t.Fatalf("DrainConsoleOutput() = %v after resync, want nil", got)
 		}
 	})
 
