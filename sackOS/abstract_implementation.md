@@ -146,8 +146,38 @@ Cause 6, raised at a safe point after the host enqueued console input or set
 EOF. The dispatch for it (`console_dispatch`) is appended at the end of the
 kernel so no existing label moves; an unknown cause still panics there.
 ```
-schedule()  // waking console readers is added by F1-05 subtask 4
+pending = con_in_pending()           // one CON_IN_HEAD snapshot
+flags = con_in_flags()
+if pending > 1024: schedule()        // corrupt counters wake nobody
+reads = count of LF in the pending bytes
+if pending > 0 and the last pending byte != LF: reads++   // partial line
+if flags.EOF: reads++                // one read returns 0
+for pid in 0 .. MAX_PROCESSES-1 while reads > 0:
+  if pcb_v[pid].flags & 0x3F == 0x31:  // mapped, not zombie, not is_waiting,
+                                       // blocked, console_wait
+    pcb_v[pid].console_wait = 0
+    pcb_v[pid].scheduler_state = ready
+    reads--
+schedule()
 ```
+At most one reader is woken per read that can return without blocking.
+Wait-blocked, zombie, unmapped, ready and running PCBs are never written, and
+the console frame is only read. A woken reader restarts `read` (see
+`con_block_reader`), so a reader that finds its input already taken blocks
+again; a reader marked ready but not yet run still counts as served, which can
+only wake one reader too many, never strand one.
+
+## con_block_reader()
+Called by `read` (F1-06) when `con_in_pending() == 0` and `CON_IN_FLAGS.EOF`
+is clear, after `exception_supervisor` saved the context. Never returns.
+```
+pcb_v[running_pid].pc -= 4               // back to the SYSCALL: read restarts
+pcb_v[running_pid].scheduler_state = blocked
+pcb_v[running_pid].console_wait = 1      // PCB flags bit 5
+schedule()
+```
+`is_waiting` (bit 2) belongs to `wait` and is left alone. Only `console_int`
+clears `console_wait`; a PCB slot reused by `fork`/`input` gets fresh flags.
 
 # Syscall handlers
 
