@@ -42,7 +42,9 @@ func (m *Machine) EnqueueConsoleBytes(data []byte) (int, error) {
 
 // SetConsoleEOF sets CON_IN_FLAGS.EOF. Bytes already in the ring stay pending
 // and are read before EOF is observed; the next successful enqueue clears it.
-// It does nothing when the frame is outside machine memory.
+// A second call while EOF is already set is a no-op, so a caller that cannot
+// tell whether it has closed the stream yet cannot make the reader observe EOF
+// twice. It does nothing when the frame is outside machine memory.
 func (m *Machine) SetConsoleEOF() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -51,7 +53,9 @@ func (m *Machine) SetConsoleEOF() {
 
 // DrainConsoleOutput removes every pending byte from the output ring and
 // returns a copy in ring order. It returns nil when the ring is empty, when
-// the frame is outside memory, or when the counters are inconsistent.
+// the frame is outside memory, or when the counters are too far apart to be
+// trusted; in that last case it resyncs the ring to empty instead of leaving
+// the console wedged (see drainConsoleOutputLocked).
 func (m *Machine) DrainConsoleOutput() []byte {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -91,6 +95,11 @@ func (m *Machine) setConsoleEOFLocked() {
 		return
 	}
 	flags := m.consoleWordLocked(CON_IN_FLAGS)
+	// Idempotent on purpose: the guest counts each EOF edge it observes, so a
+	// repeated close must not re-publish the bit and wake an extra reader.
+	if flags&ConsoleInEOF != 0 {
+		return
+	}
 	m.setConsoleWordLocked(CON_IN_FLAGS, flags|ConsoleInEOF)
 }
 
@@ -102,9 +111,18 @@ func (m *Machine) drainConsoleOutputLocked() []byte {
 	head := m.consoleWordLocked(CON_OUT_HEAD)
 	tail := m.consoleWordLocked(CON_OUT_TAIL)
 	pending := head - tail
-	// Counters more than one ring apart cannot be drained in order; leave them
-	// untouched for inspection instead of returning stale bytes.
-	if pending == 0 || pending > ConsoleRingBytes {
+	if pending == 0 {
+		return nil
+	}
+	// Policy: more than one ring of pending bytes cannot come from a healthy
+	// producer, and with no OVERFLOW bit on this frame there is nothing to
+	// report it to. Rather than stay wedged (every push refused, every drain
+	// empty), the drain treats the frame as corrupt, resyncs tail to head so
+	// the ring reads empty, and lets the guest push again. The bytes in that
+	// span are unusable: no slot can be attributed to them without a valid
+	// tail, so they are dropped rather than returned out of order.
+	if pending > ConsoleRingBytes {
+		m.setConsoleWordLocked(CON_OUT_TAIL, head)
 		return nil
 	}
 
