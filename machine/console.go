@@ -43,20 +43,10 @@ func (m *Machine) EnqueueConsoleBytes(data []byte) (int, error) {
 
 // SetConsoleEOF sets CON_IN_FLAGS.EOF. Bytes already in the ring stay pending
 // and are read before EOF is observed; the next successful enqueue clears it.
-<<<<<<< HEAD
 // A second call while EOF is already set is a no-op, so a caller that cannot
 // tell whether it has closed the stream yet cannot make the reader observe EOF
 // twice. It raises the console wake so a blocked reader can observe EOF.
-=======
-<<<<<<< HEAD
-// It raises the console wake so a blocked reader can observe EOF.
->>>>>>> origin/feat/f1-05-console-wake-57
 // It does nothing when the frame is outside machine memory.
-=======
-// A second call while EOF is already set is a no-op, so a caller that cannot
-// tell whether it has closed the stream yet cannot make the reader observe EOF
-// twice. It does nothing when the frame is outside machine memory.
->>>>>>> origin/feat/f1-05-console-accessors-57
 func (m *Machine) SetConsoleEOF() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
