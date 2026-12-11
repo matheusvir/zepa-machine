@@ -387,7 +387,8 @@ func TestConsoleTransport(t *testing.T) {
 	t.Run("drain also recovers when the tail lags more than one ring", func(t *testing.T) {
 		m := newConsoleMachine(t)
 		setConsoleWord(m, CON_OUT_HEAD, 10)
-		setConsoleWord(m, CON_OUT_TAIL, 10-ConsoleRingBytes-1)
+		var head uint32 = 10
+		setConsoleWord(m, CON_OUT_TAIL, head-ConsoleRingBytes-1)
 		if got := m.DrainConsoleOutput(); got != nil {
 			t.Fatalf("DrainConsoleOutput() = %v, want nil", got)
 		}
