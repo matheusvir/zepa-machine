@@ -68,7 +68,7 @@ func (m *Machine) requestControl(slot *pendingControl, payload []byte) error {
 // instruction boundary is a safe point. The transfer buffer is shared, so one
 // request per safe point keeps payloads from overwriting each other before
 // the kernel handler reads them. Priority follows the existing order:
-// kill before input. The caller must hold m.mu.
+// kill, then input, then a console wake. The caller must hold m.mu.
 func (m *Machine) serviceControlLocked() {
 	if !m.atSafePointLocked() {
 		return
@@ -83,6 +83,9 @@ func (m *Machine) serviceControlLocked() {
 		m.writeTransferBufferLocked(m.pendingInput.payload)
 		m.pendingInput = pendingControl{}
 		m.exception(inputInt)
+	case m.consoleFlag:
+		m.consoleFlag = false
+		m.exception(consoleInt)
 	}
 }
 

@@ -32,8 +32,9 @@ var (
 )
 
 // EnqueueConsoleBytes appends data to the input ring as one unit: either all
-// bytes are published or none are. On success it sets DATA, clears EOF and
-// returns len(data). An empty data changes nothing and returns 0.
+// bytes are published or none are. On success it sets DATA, clears EOF,
+// raises the console wake and returns len(data). An empty data changes nothing
+// and returns 0.
 func (m *Machine) EnqueueConsoleBytes(data []byte) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -44,7 +45,8 @@ func (m *Machine) EnqueueConsoleBytes(data []byte) (int, error) {
 // and are read before EOF is observed; the next successful enqueue clears it.
 // A second call while EOF is already set is a no-op, so a caller that cannot
 // tell whether it has closed the stream yet cannot make the reader observe EOF
-// twice. It does nothing when the frame is outside machine memory.
+// twice. It raises the console wake so a blocked reader can observe EOF.
+// It does nothing when the frame is outside machine memory.
 func (m *Machine) SetConsoleEOF() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -87,6 +89,7 @@ func (m *Machine) enqueueConsoleBytesLocked(data []byte) (int, error) {
 	m.setConsoleWordLocked(CON_IN_HEAD, head+uint32(len(data)))
 	flags := m.consoleWordLocked(CON_IN_FLAGS)
 	m.setConsoleWordLocked(CON_IN_FLAGS, (flags|ConsoleInData)&^ConsoleInEOF)
+	m.wakeConsoleLocked()
 	return len(data), nil
 }
 
@@ -101,6 +104,18 @@ func (m *Machine) setConsoleEOFLocked() {
 		return
 	}
 	m.setConsoleWordLocked(CON_IN_FLAGS, flags|ConsoleInEOF)
+	m.wakeConsoleLocked()
+}
+
+// wakeConsoleLocked marks a console wake for serviceControlLocked and wakes a
+// stopped CPU owner. Wakes coalesce: the handler re-reads the ring, so one
+// pending wake covers any number of updates.
+func (m *Machine) wakeConsoleLocked() {
+	m.consoleFlag = true
+	select {
+	case m.controlWake <- struct{}{}:
+	default:
+	}
 }
 
 func (m *Machine) drainConsoleOutputLocked() []byte {

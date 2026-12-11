@@ -446,6 +446,96 @@ func TestConsoleTransport(t *testing.T) {
 		}
 	})
 
+	t.Run("wake cause is appended after the existing causes", func(t *testing.T) {
+		causes := []uint32{clockInt, inputInt, killInt, syscallExc, faultExc, pageFaultExc, consoleInt}
+		for want, got := range causes {
+			if got != uint32(want) {
+				t.Fatalf("cause %d = %d: existing numbers must not move", want, got)
+			}
+		}
+		if got := exceptionName(consoleInt); got != "console" {
+			t.Fatalf("exceptionName(consoleInt) = %q, want console", got)
+		}
+	})
+
+	t.Run("wake is raised by enqueue and EOF, not by refusals", func(t *testing.T) {
+		m := newConsoleMachine(t)
+		expectWake := func(what string, want bool) {
+			t.Helper()
+			if m.consoleFlag != want || (len(m.controlWake) == 1) != want {
+				t.Fatalf("%s: consoleFlag=%v wake tokens=%d, want %v", what, m.consoleFlag, len(m.controlWake), want)
+			}
+			m.consoleFlag = false
+			if len(m.controlWake) == 1 {
+				<-m.controlWake
+			}
+		}
+
+		mustEnqueue(t, m, []byte("a\n"))
+		expectWake("enqueue", true)
+		m.SetConsoleEOF()
+		expectWake("SetConsoleEOF", true)
+		_, _ = m.EnqueueConsoleBytes(nil)
+		expectWake("empty enqueue", false)
+		mustEnqueue(t, m, patternBytes(int(ConsoleRingBytes)-2, 1))
+		expectWake("filling enqueue", true)
+		_, _ = m.EnqueueConsoleBytes([]byte{'\n'})
+		expectWake("refused enqueue", false)
+
+		small := NewMachine(int(ConsoleFrameEnd)-1, false)
+		small.SetConsoleEOF()
+		if small.consoleFlag {
+			t.Fatal("SetConsoleEOF raised a wake without a console frame")
+		}
+	})
+
+	t.Run("wake is delivered only at a safe point, after kill", func(t *testing.T) {
+		m := newSafePointMachine(t, false, 0) // interrupts disabled
+		mustEnqueue(t, m, []byte("x\n"))
+
+		m.serviceControlLocked()
+		if !m.consoleFlag || m.registers[ecr] != 0 || m.registers[pc] != 0 {
+			t.Fatal("console wake delivered with interrupts disabled")
+		}
+
+		m.registers[sr] = srInterruptEnabled
+		if err := m.RequestKill(4); err != nil {
+			t.Fatalf("RequestKill: %v", err)
+		}
+		m.serviceControlLocked()
+		if m.registers[ecr] != killInt || !m.consoleFlag {
+			t.Fatal("kill must be delivered first and the console wake must stay pending")
+		}
+
+		m.serviceControlLocked() // inside the kill handler: not a safe point
+		if !m.consoleFlag {
+			t.Fatal("console wake delivered inside a handler")
+		}
+
+		m.mret(Instruction{})
+		m.serviceControlLocked()
+		if m.registers[ecr] != consoleInt || m.consoleFlag || m.registers[pc] != safePointHandlerAddr {
+			t.Fatalf("ecr=%d flag=%v pc=%#x, want consoleInt delivered and cleared", m.registers[ecr], m.consoleFlag, m.registers[pc])
+		}
+	})
+
+	t.Run("wake reaches a stopped CPU without consuming a step", func(t *testing.T) {
+		m := newSafePointMachine(t, true, srInterruptEnabled)
+		go m.Boot()
+
+		mustEnqueue(t, m, []byte("y\n"))
+		waitFor(t, "console wake at the stopped safe point", func() bool {
+			return m.GetRegisters()[ecr] == consoleInt
+		})
+		if got := m.GetInstructionsExecuted(); got != 0 {
+			t.Fatalf("instructions executed = %d, want 0", got)
+		}
+		step(t, m) // the handler's MRET; no stray DoneChan send was left
+		if got := m.GetInstructionsExecuted(); got != 1 {
+			t.Fatalf("instructions executed after step = %d, want 1", got)
+		}
+	})
+
 	t.Run("concurrent producer and consumer keep every byte in order", func(t *testing.T) {
 		m := newConsoleMachine(t)
 		const lines = 200

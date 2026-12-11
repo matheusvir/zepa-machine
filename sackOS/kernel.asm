@@ -310,7 +310,7 @@ exception_supervisor:
         CMP ECR W0
         BEQ page_fault_exc
 
-        JUMP #0   ; invalid exception cause, panic
+        JUMP console_dispatch
 ; INTERRUPTIONS
 
 
@@ -3263,3 +3263,269 @@ event_publish:
   event_publish_busy:
     MV W9, #6
     JMPR W8
+
+; Console ring primitives (F1-05, refs #57; layout INT-06 #48 §3.2).
+; The console frame is kernel virtual 0xF012A000 (physical 0x3012A000). Both
+; rings are 1024-byte byte rings with monotonic 32-bit head/tail counters:
+; byte index = counter & 0x3FF, empty = head == tail, full = head - tail == 1024.
+; The TUI produces CON_IN and consumes CON_OUT through the machine accessors;
+; these helpers are the kernel side. A producer stores the bytes before it
+; advances head; a consumer copies the bytes before it advances tail.
+; ABI (same as image_validate/event_publish): kernel mode, MMU on, interrupts
+; disabled, W8 = continuation, result in W9. Preserved: W0-W4, W8, K0, K1,
+; UPTR, KPTR, SP, ECR, ESA, ESR, EPC, EFA and the SR bits other than the
+; comparison flags. Clobbered: W5, W6, W7, W9 and the comparison flags.
+; MV sign-extends #0xA000 to 0xFFFFA000 (-0x6000), so the high half is
+; 0xF013: 0xF0130000 - 0x6000 = 0xF012A000.
+
+; con_in_pending: bytes waiting in the input ring.
+; Out: W9 = CON_IN_HEAD - CON_IN_TAIL. Uses no stack and stores nothing.
+con_in_pending:
+  MV W5, #0xF013
+  MV W6, #16
+  SHL W5, W5, W6
+  MV W6, #0xA000
+  ADD W5, W5, W6          ; W5 = console frame
+  LOAD W6, W5             ; W6 = CON_IN_HEAD
+  MV W7, #4
+  ADD W7, W5, W7
+  LOAD W7, W7             ; W7 = CON_IN_TAIL
+  SUB W9, W6, W7
+  JMPR W8
+
+; con_in_flags: the CON_IN_FLAGS word, written only by the TUI.
+; Out: W9 = flags (bit 0 EOF, bit 1 DATA, bit 2 ATTACHED). Uses no stack and
+; stores nothing.
+con_in_flags:
+  MV W5, #0xF013
+  MV W6, #16
+  SHL W5, W5, W6
+  MV W6, #0xA000
+  ADD W5, W5, W6          ; W5 = console frame
+  MV W6, #8
+  ADD W6, W5, W6
+  LOAD W9, W6             ; W9 = CON_IN_FLAGS
+  JMPR W8
+
+; con_in_pop(dst, max): move bytes from the input ring to dst.
+; In:  W7 = destination virtual address, W6 = maximum byte count.
+; Out: W9 = bytes copied = the next min(max, pending) bytes, stopping after the
+;      first LF (0x0A), which is copied and counted. CON_IN_TAIL advances by
+;      W9 with one store, after the last byte is copied; when W9 = 0 (max 0
+;      or empty ring) nothing is stored. W7 ends one past the last byte copied.
+;      Counters claiming more than 1024 pending bytes (a tail moved past head
+;      is corruption) read as empty: nothing is copied and CON_IN_TAIL is
+;      unchanged, so the kernel never replays stale ring bytes.
+; The caller guarantees [dst, dst + max) is mapped and writable: the kernel
+; has no nested exception handling. CON_IN_HEAD is read once, so bytes the
+; TUI publishes during the call are left for the next one.
+; Stack: pushes W0-W4 (20 bytes); every return pops them.
+con_in_pop:
+  MV W5, #4
+  SUB SP, SP, W5
+  STORE W0, SP
+  SUB SP, SP, W5
+  STORE W1, SP
+  SUB SP, SP, W5
+  STORE W2, SP
+  SUB SP, SP, W5
+  STORE W3, SP
+  SUB SP, SP, W5
+  STORE W4, SP
+
+  MV W0, #0xF013
+  MV W5, #16
+  SHL W0, W0, W5
+  MV W5, #0xA000
+  ADD W0, W0, W5          ; W0 = console frame
+  LOAD W1, W0             ; W1 = CON_IN_HEAD snapshot
+  MV W5, #4
+  ADD W5, W0, W5
+  LOAD W2, W5             ; W2 = cursor = CON_IN_TAIL
+  MV W5, #0
+  ADD W3, W2, W5          ; W3 = CON_IN_TAIL on entry
+  SUB W9, W1, W2          ; W9 = pending
+  MV W5, #0x400
+  CMP W9, W5
+  BGT con_in_pop_done     ; corrupt counters read as empty
+  MV W5, #0x10
+  ADD W0, W0, W5          ; W0 = CON_IN_BUF
+
+  con_in_pop_loop:
+    MV W5, #0
+    CMP W6, W5
+    BEQ con_in_pop_done   ; max reached
+    CMP W2, W1
+    BEQ con_in_pop_done   ; ring empty
+    MV W5, #0x3FF
+    AND W4, W2, W5
+    ADD W4, W0, W4        ; W4 = &CON_IN_BUF[cursor & 0x3FF]
+    LDB W4, W4
+    STRB W4, W7
+    MV W5, #1
+    ADD W7, W7, W5
+    ADD W2, W2, W5
+    SUB W6, W6, W5
+    MV W5, #0x0A
+    CMP W4, W5
+    BEQ con_in_pop_done   ; the LF ends the line
+    JUMP con_in_pop_loop
+
+  con_in_pop_done:
+    SUB W9, W2, W3        ; W9 = bytes copied
+    MV W5, #0
+    CMP W9, W5
+    BEQ con_in_pop_return
+    MV W5, #0x0C
+    SUB W5, W0, W5        ; W5 = &CON_IN_TAIL (CON_IN_BUF - 0x0C)
+    STORE W2, W5          ; consume: the only store outside the stack
+
+  con_in_pop_return:
+    MV W5, #4
+    LOAD W4, SP
+    ADD SP, SP, W5
+    LOAD W3, SP
+    ADD SP, SP, W5
+    LOAD W2, SP
+    ADD SP, SP, W5
+    LOAD W1, SP
+    ADD SP, SP, W5
+    LOAD W0, SP
+    ADD SP, SP, W5
+    JMPR W8
+
+; con_out_free: free bytes in the output ring.
+; Out: W9 = 1024 - (CON_OUT_HEAD - CON_OUT_TAIL), or 0 when the counters
+;      claim more than 1024 used bytes (a tail moved past head is treated as
+;      full, so the kernel never overwrites undrained output). Uses no stack
+;      and stores nothing.
+con_out_free:
+  MV W5, #0xF013
+  MV W6, #16
+  SHL W5, W5, W6
+  MV W6, #0xA000
+  ADD W5, W5, W6          ; W5 = console frame
+  MV W6, #0x410
+  ADD W6, W5, W6
+  LOAD W7, W6             ; W7 = CON_OUT_HEAD
+  MV W6, #0x414
+  ADD W6, W5, W6
+  LOAD W6, W6             ; W6 = CON_OUT_TAIL
+  SUB W7, W7, W6          ; W7 = used
+  MV W9, #0x400
+  CMP W7, W9
+  BGT con_out_free_none
+  SUB W9, W9, W7
+  JMPR W8
+  con_out_free_none:
+    MV W9, #0
+    JMPR W8
+
+; con_out_push(src, length): all-or-nothing copy into the output ring.
+; In:  W7 = source virtual address, W6 = length.
+; Out: W9 = length when it fits in con_out_free: the bytes are copied, then
+;      CON_OUT_HEAD advances by length as the last store (length 0 stores
+;      nothing). W9 = -3 (ENOSPC, contracts.md §3.4) when it does not fit:
+;      no byte is copied, CON_OUT_HEAD is unchanged and CON_OUT_FLAGS bit 0
+;      (OVERFLOW, diagnostic) is set. The kernel never clears OVERFLOW.
+; The caller guarantees [src, src + length) is mapped and enforces
+; MAX_XFER. W7 ends one past the last byte copied.
+; Stack: pushes W0-W4 (20 bytes); every return pops them.
+con_out_push:
+  MV W5, #4
+  SUB SP, SP, W5
+  STORE W0, SP
+  SUB SP, SP, W5
+  STORE W1, SP
+  SUB SP, SP, W5
+  STORE W2, SP
+  SUB SP, SP, W5
+  STORE W3, SP
+  SUB SP, SP, W5
+  STORE W4, SP
+
+  MV W0, #0xF013
+  MV W5, #16
+  SHL W0, W0, W5
+  MV W5, #0xA000
+  ADD W0, W0, W5          ; W0 = console frame
+  MV W5, #0x410
+  ADD W0, W0, W5          ; W0 = &CON_OUT_HEAD
+  LOAD W1, W0             ; W1 = cursor = CON_OUT_HEAD
+  MV W5, #4
+  ADD W5, W0, W5
+  LOAD W2, W5             ; W2 = CON_OUT_TAIL
+  SUB W2, W1, W2          ; W2 = used
+  MV W3, #0x400
+  CMP W2, W3
+  BGT con_out_push_full   ; corrupt counters read as full
+  SUB W3, W3, W2          ; W3 = free
+  CMP W6, W3
+  BGT con_out_push_full
+
+  MV W5, #0
+  ADD W3, W1, W5          ; W3 = CON_OUT_HEAD on entry
+  MV W2, #0x10
+  ADD W2, W0, W2          ; W2 = CON_OUT_BUF (&CON_OUT_HEAD + 0x10)
+
+  con_out_push_loop:
+    MV W5, #0
+    CMP W6, W5
+    BEQ con_out_push_publish
+    LDB W4, W7
+    MV W5, #0x3FF
+    AND W5, W1, W5
+    ADD W5, W2, W5        ; W5 = &CON_OUT_BUF[cursor & 0x3FF]
+    STRB W4, W5
+    MV W5, #1
+    ADD W7, W7, W5
+    ADD W1, W1, W5
+    SUB W6, W6, W5
+    JUMP con_out_push_loop
+
+  con_out_push_publish:
+    SUB W9, W1, W3        ; W9 = length
+    MV W5, #0
+    CMP W9, W5
+    BEQ con_out_push_return
+    STORE W1, W0          ; publish: CON_OUT_HEAD is the last store
+    JUMP con_out_push_return
+
+  con_out_push_full:
+    MV W5, #8
+    ADD W5, W0, W5        ; W5 = &CON_OUT_FLAGS
+    LOAD W4, W5
+    MV W3, #1
+    OR W4, W4, W3
+    STORE W4, W5          ; OVERFLOW
+    MV W9, #-3
+
+  con_out_push_return:
+    MV W5, #4
+    LOAD W4, SP
+    ADD SP, SP, W5
+    LOAD W3, SP
+    ADD SP, SP, W5
+    LOAD W2, SP
+    ADD SP, SP, W5
+    LOAD W1, SP
+    ADD SP, SP, W5
+    LOAD W0, SP
+    ADD SP, SP, W5
+    JMPR W8
+
+; console_dispatch continues jumpToHandler for cause 6 (consoleInt, F1-05),
+; appended here so no existing label moves. W0 = 5 and W1 = 1 on entry.
+console_dispatch:
+    ADD W0 W0 W1
+
+    CMP ECR W0
+    BEQ console_int
+
+    JUMP #0   ; invalid exception cause, panic
+
+; console_int: the host enqueued input or set EOF. Waking console readers is
+; F1-05 subtask 4; schedule already covers both a running process and the idle
+; loop (running_pid = -1), where an MRET would never pick a ready reader.
+console_int:
+    JUMP schedule
