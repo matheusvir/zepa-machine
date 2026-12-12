@@ -73,33 +73,55 @@ schedule()
 
 ## input_int()
 ```
-Extract the size from buffer
+if control.request.valid_token != control.request.ack_token
+   and control.request.kind == init:
+  init_root(control.request)
+else:
+  run the legacy input path using the transfer buffer
+  // RequestInput and typed RequestInit remain separate ingress paths.
+  schedule()
+```
 
-for pid in range(0, MAX_PROCESSES):
-  if pcb_v[pid].is_mapped = 0:
-    //initialize the PCB
-    pcb_v[pid].is_mapped = 1
-    pcb_v[pid].is_zombie = 0
-    pcb_v[pid].is_waiting = 0
-    pcb_v[pid].scheduler_state = ready
-    pcb_v[pid].parent_pid = -1
-    pcb_v[pid].child = -1
-    pcb_v[pid].next_sibling = -1
-    pcb_v[pid].prev_sibling = -1
-    pcb_v[pid].status_addr = -1
-    pcb_v[pid].pages_used = 0
+## init_root(request)
+```
+read ImageID and RequestID; acknowledge the consumed request token
+set control.status.phase = initializing
 
-    SP = 3GB (user virtual memory limit)
-    //All other registers are 0
-    load pid UPTR
-    for page_id in range(0, buffer_size/4KB):
-      x = map_page(page_id)
-      if x != 0:
-        kill(pid)
-    Copy the buffer (BUFFER bytes) to the user memory
-    break
+validate ImageID with image_validate()
+validate bootstrap metadata and executable length
+if validation fails:
+  publish init-failed result and event with PID = -1
+  restore control.status.phase = ready
+  schedule()
 
-schedule()
+find an unmapped PCB below MAX_PROCESSES (at most PCBCount)
+if no PCB exists:
+  publish init-failed with reason no-pcb and PID = -1
+  restore control.status.phase = ready
+  schedule()
+
+page_release(PCB)                 // verify and clear residual user mappings
+if the page table is inconsistent:
+  publish init-failed with reason invalid-layout and PID = -1
+  restore control.status.phase = ready
+  schedule()
+
+keep PCB.flags.is_mapped = 0      // reservation is not schedulable
+initialize root links to -1 and clear saved registers
+set UPTR = PCB.page_table
+if map_page(0) fails:
+  publish init-failed with reason no-frames and PID = -1
+  restore control.status.phase = ready
+  schedule()
+
+zero user virtual page 0
+copy bootstrap bytes from control + 0x200 to user virtual address 0
+set PCB.W8 = full 32-bit ImageID
+set PCB.PC = 0, PCB.SP = 3GB, PCB.SR = 56
+set PCB.flags = mapped | ready  // final state store, after the copy
+restore control.status.phase = ready
+publish init-created event, then init-created result
+schedule()                        // MRET enters the intermediate process
 ```
 
 ## kill_int()

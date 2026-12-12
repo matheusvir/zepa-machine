@@ -44,21 +44,18 @@ func (kernelInitOperation) Start(tx *ControlTransaction) {
 }
 
 func publishInitIngressFailure(tx *ControlTransaction, request ControlRequest) {
-	eventErr := tx.PublishEventLocked(ControlEvent{
+	// Admission reserves both output slots. Attempt the streams independently:
+	// an event-slot failure must not suppress a usable terminal result.
+	tx.PublishEventLocked(ControlEvent{
 		Kind:    EventInitFailed,
 		Reason:  ReasonInvalidLayout,
 		PID:     math.MaxUint32,
 		ImageID: request.ImageID,
 	})
-	resultErr := tx.PublishResultLocked(ControlResult{
+	tx.PublishResultLocked(ControlResult{
 		Kind:    ResultInitFailed,
 		Reason:  ReasonInvalidLayout,
 		PID:     math.MaxUint32,
 		ImageID: request.ImageID,
 	})
-	// Admission reserves both output slots. Errors here mean the shared
-	// protocol state violated the CPU owner's safe-point guarantees; there is
-	// no further safe publication path from this operation.
-	_ = eventErr
-	_ = resultErr
 }
