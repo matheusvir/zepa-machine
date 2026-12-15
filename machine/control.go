@@ -20,7 +20,10 @@ import (
 // mailboxes: a record whose valid token differs from its ack is copied into a
 // bounded host store and the ack is written, so a record survives PCB removal
 // or reuse. Host readers then consume the store through ReadResult/AckResult
-// and ReadEvent/AckEvent, which never touch guest RAM.
+// and ReadEvent/AckEvent, which never touch guest RAM. Each ack wakes the CPU
+// owner, so a record left in its mailbox by a full store is captured, and the
+// FIFO resumes, even while the CPU is stopped (OSTEP ch. 30: the consumer
+// signals the producer after get; xv6 piperead calls wakeup(&pi->nwrite)).
 //
 // The design follows io_uring: Submit is the submission queue (RequestID plays
 // the role of user_data), the host store is the completion queue, and a
@@ -40,7 +43,9 @@ const (
 	ControlQueueCapacity = 8
 	// One admitted operation produces at most one terminal result and two
 	// events (exec-started plus one terminal event). Admission reserves room
-	// for all of them so their capture cannot fail.
+	// for all of them. Exec records published outside the FIFO may use that
+	// room first; the operation's records then wait in their mailboxes until
+	// a reader acks, and none is dropped.
 	controlResultsPerOperation = 1
 	controlEventsPerOperation  = 2
 
@@ -225,18 +230,22 @@ func (m *Machine) ReadResult(ctx context.Context) (ControlResult, error) {
 }
 
 // AckResult releases the oldest unacknowledged result. token must be its
-// ValidToken; any other value returns ErrControlAckMismatch.
+// ValidToken; any other value returns ErrControlAckMismatch. Freeing an entry
+// wakes the CPU owner, as a consumer signals the producer of a bounded buffer.
 func (m *Machine) AckResult(ctx context.Context, token PublicationToken) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c := &m.control
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if len(c.results) == 0 || c.results[0].ValidToken != token {
+		c.mu.Unlock()
 		return ErrControlAckMismatch
 	}
 	c.results = c.results[1:]
+	c.mu.Unlock()
+
+	m.wakeControl()
 	return nil
 }
 
@@ -252,18 +261,22 @@ func (m *Machine) ReadEvent(ctx context.Context) (ControlEvent, error) {
 }
 
 // AckEvent releases the oldest unacknowledged event. token must be its
-// ValidToken; any other value returns ErrControlAckMismatch.
+// ValidToken; any other value returns ErrControlAckMismatch. Freeing an entry
+// wakes the CPU owner, as a consumer signals the producer of a bounded buffer.
 func (m *Machine) AckEvent(ctx context.Context, token PublicationToken) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	c := &m.control
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if len(c.events) == 0 || c.events[0].ValidToken != token {
+		c.mu.Unlock()
 		return ErrControlAckMismatch
 	}
 	c.events = c.events[1:]
+	c.mu.Unlock()
+
+	m.wakeControl()
 	return nil
 }
 
@@ -371,10 +384,15 @@ func (m *Machine) serviceControlFIFOLocked() bool {
 	c.mu.Lock()
 	if tx := c.active; tx != nil {
 		// A continuation belongs to the operation already in service, so it
-		// skips the admission gates (phase, result ack) and needs only kernel
-		// readiness. Without a continuation the transaction keeps the FIFO.
+		// skips the phase gate and needs only kernel readiness and a drained
+		// result slot. Exec publishes results outside the FIFO; if one waits
+		// in the slot because the host store is full, the continuation stays
+		// pending until capture frees the slot, so its result can always be
+		// published. Without a continuation the transaction keeps the FIFO.
 		step := tx.next
-		if step == nil || m.controlWordLocked(ControlStatusOffset+StatusReadyOffset) != 1 {
+		if step == nil || m.controlWordLocked(ControlStatusOffset+StatusReadyOffset) != 1 ||
+			m.controlWordLocked(ControlResultOffset+ResultValidTokenOffset) !=
+				m.controlWordLocked(ControlResultOffset+ResultAckTokenOffset) {
 			c.mu.Unlock()
 			return false
 		}

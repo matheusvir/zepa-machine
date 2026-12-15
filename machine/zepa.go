@@ -593,11 +593,14 @@ func (m *Machine) Boot() {
 			select {
 			case <-m.StepChan:
 			case <-m.controlWake:
-				// Control-only wakeup at a stopped CPU: service pending control
-				// if this instruction boundary is a safe point, without
-				// executing a guest instruction. The coordinator is not waiting
-				// on DoneChan here, so none is sent.
+				// Control-only wakeup at a stopped CPU: capture a record that
+				// a full host store left in its mailbox (a reader ack may have
+				// made room, F2-13), then service pending control if this
+				// instruction boundary is a safe point, without executing a
+				// guest instruction. The coordinator is not waiting on
+				// DoneChan here, so none is sent.
 				m.mu.Lock()
+				m.captureControlLocked()
 				m.serviceControlLocked()
 				m.mu.Unlock()
 				continue
