@@ -523,6 +523,142 @@ func TestControlSlowConsumerBackpressure(t *testing.T) {
 // TestControlAdmissionReservesStoreRoomForOneOperation leaves one free event
 // entry with every mailbox drained. An exec needs two events, so admission
 // waits until the consumer frees one more entry.
+// TestControlAckWakesStoppedOwnerForEventBackpressure checks that, with the
+// CPU stopped and no step, a reader ack wakes the owner to capture the event
+// that a full store left in its slot, and that admission then proceeds. No
+// request is queued while the reader drains, so the acks are the only wakeups.
+func TestControlAckWakesStoppedOwnerForEventBackpressure(t *testing.T) {
+	m := newControlMachine(t, true)
+	op := &controlOp{}
+	m.RegisterControlOperation(RequestInit, op)
+	ctx := context.Background()
+
+	total := ControlEventStoreCapacity + 1
+	for i := 1; i <= ControlEventStoreCapacity; i++ {
+		kernelPublishEvent(m, ControlEvent{Kind: EventExecStarted, PID: uint32(i)})
+		capture(m)
+	}
+	kernelPublishEvent(m, ControlEvent{Kind: EventExecStarted, PID: uint32(total)})
+	bootForTest(t, m)
+
+	for want := 1; want <= total; want++ {
+		e := readEventWithin(t, m)
+		if e.PID != uint32(want) || e.ValidToken != PublicationToken(want) {
+			t.Fatalf("event = %+v, want PID and token %d", e, want)
+		}
+		if err := m.AckEvent(ctx, e.ValidToken); err != nil {
+			t.Fatalf("AckEvent: %v", err)
+		}
+	}
+	id, err := m.Submit(ctx, ControlRequest{Kind: RequestInit})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitFor(t, "admission after the reader caught up", func() bool {
+		return equalIDs(op.startedIDs(), []RequestID{id})
+	})
+	if got := m.GetInstructionsExecuted(); got != 0 {
+		t.Fatalf("executed %d instructions, want 0: progress must not need a step", got)
+	}
+}
+
+// TestControlAckWakesStoppedOwnerForResultBackpressure is the result-stream
+// counterpart: exec results fill the store, one waits in the slot, and acks
+// alone drain it and let the next request in.
+func TestControlAckWakesStoppedOwnerForResultBackpressure(t *testing.T) {
+	m := newControlMachine(t, true)
+	op := &controlOp{}
+	m.RegisterControlOperation(RequestInit, op)
+	ctx := context.Background()
+
+	total := ControlResultStoreCapacity + 1
+	for i := 1; i <= ControlResultStoreCapacity; i++ {
+		kernelPublishResult(t, m, ControlResult{Kind: ResultExecFailed, PID: uint32(i)})
+		capture(m)
+	}
+	kernelPublishResult(t, m, ControlResult{Kind: ResultExecFailed, PID: uint32(total)})
+	bootForTest(t, m)
+
+	for want := 1; want <= total; want++ {
+		r := readResultWithin(t, m)
+		if r.PID != uint32(want) || r.ValidToken != PublicationToken(want) {
+			t.Fatalf("result = %+v, want PID and token %d", r, want)
+		}
+		if err := m.AckResult(ctx, r.ValidToken); err != nil {
+			t.Fatalf("AckResult: %v", err)
+		}
+	}
+	id, err := m.Submit(ctx, ControlRequest{Kind: RequestInit})
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitFor(t, "admission after the reader caught up", func() bool {
+		return equalIDs(op.startedIDs(), []RequestID{id})
+	})
+	if got := m.GetInstructionsExecuted(); got != 0 {
+		t.Fatalf("executed %d instructions, want 0: progress must not need a step", got)
+	}
+}
+
+// TestControlContinuationWaitsForResultSlot checks that a continuation does
+// not run while an exec result waits in the result slot. Run there, its
+// PublishResultLocked would fail and the transaction would hold the FIFO
+// forever; instead it runs once capture drains the slot.
+func TestControlContinuationWaitsForResultSlot(t *testing.T) {
+	m := newControlMachine(t, false)
+	ran := false
+	load := &controlOp{}
+	load.onStart = func(tx *ControlTransaction) {
+		// The off-lock work (assembly) finishes at once.
+		if err := tx.Continue(func(tx *ControlTransaction) {
+			ran = true
+			if err := tx.PublishResultLocked(ControlResult{Kind: ResultLoadOK, ImageID: 9}); err != nil {
+				t.Errorf("PublishResultLocked: %v", err)
+			}
+		}); err != nil {
+			t.Errorf("Continue: %v", err)
+		}
+	}
+	m.RegisterControlOperation(RequestLoad, load)
+	ctx := context.Background()
+	loadID, _ := m.Submit(ctx, ControlRequest{Kind: RequestLoad})
+	service(m)
+	if len(load.startedIDs()) != 1 {
+		t.Fatal("load not admitted")
+	}
+
+	// Meanwhile the guest's exec results fill the store and one more waits
+	// in the slot, as with a reader that has fallen behind.
+	execResults := ControlResultStoreCapacity + 1
+	for i := 1; i <= execResults; i++ {
+		kernelPublishResult(t, m, ControlResult{Kind: ResultExecFailed, PID: uint32(i)})
+		capture(m)
+	}
+	service(m)
+	if ran {
+		t.Fatal("continuation ran while an exec result occupied the result slot")
+	}
+
+	for want := 1; want <= execResults; want++ {
+		r := readResultWithin(t, m)
+		if r.Kind != ResultExecFailed || r.PID != uint32(want) {
+			t.Fatalf("result = %+v, want exec-failed for PID %d", r, want)
+		}
+		if err := m.AckResult(ctx, r.ValidToken); err != nil {
+			t.Fatalf("AckResult: %v", err)
+		}
+		capture(m)
+	}
+	service(m)
+	r := readResultWithin(t, m)
+	if r.RequestID != loadID || r.Kind != ResultLoadOK || r.ImageID != 9 {
+		t.Fatalf("result = %+v, want load-ok for request %d", r, loadID)
+	}
+	if id := activeRequestID(m); id != 0 {
+		t.Fatalf("transaction %d still in service after its result was captured", id)
+	}
+}
+
 func TestControlAdmissionReservesStoreRoomForOneOperation(t *testing.T) {
 	m := newControlMachine(t, false)
 	op := &controlOp{}
