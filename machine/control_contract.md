@@ -243,8 +243,8 @@ acknowledgment by the reader.
   transaction in service. Its `ControlOperation.Start` runs under the machine
   mutex; off-lock work (assembly) reports back with
   `ControlTransaction.Continue`, which runs at a later instruction boundary
-  outside a handler. The transaction ends only when a result carrying its
-  RequestID is captured.
+  outside a handler and with the result slot drained. The transaction ends
+  only when a result carrying its RequestID is captured.
 * **Capture.** The designated reader of the result and event slots is the
   CPU owner. After every instruction it copies each slot whose valid token
   differs from its ack into the host store and writes the ack, so a slot is
@@ -258,12 +258,14 @@ acknowledgment by the reader.
   and events are independent streams; a terminal result may be read before
   the event that preceded it.
 * **Backpressure.** The store holds one full FIFO of records
-  (`ControlResultStoreCapacity` 8, `ControlEventStoreCapacity` 16). Requests
-  admitted through the FIFO always fit because of the admission reservation.
-  Exec events do not pass through admission: if the store is full, the event
-  stays unacknowledged in its slot, `event_publish` returns 6 (slot busy),
-  and the kernel keeps its bounded pending event as described above. No
-  record is dropped.
+  (`ControlResultStoreCapacity` 8, `ControlEventStoreCapacity` 16), and
+  admission reserves room for one operation's records. Exec results and
+  events do not pass through admission and may use that room first. A record
+  that does not fit stays unacknowledged in its slot: for an event,
+  `event_publish` returns 6 (slot busy) and the kernel keeps its bounded
+  pending event as described above; a pending continuation waits for the
+  result slot to drain. Every host ack wakes the CPU owner, which captures
+  the waiting record even while the CPU is stopped. No record is dropped.
 * **Lock order.** The machine mutex, then the control mutex. Code holding the
   control mutex never takes the machine mutex, and no lock is held while
   waiting for the CPU, a reader, or off-lock work.
