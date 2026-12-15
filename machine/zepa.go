@@ -97,6 +97,7 @@ const (
 	syscallExc
 	faultExc
 	pageFaultExc
+	consoleInt // appended: earlier cause numbers keep their values
 )
 
 const TIMER_INTERVAL = 128
@@ -152,6 +153,7 @@ type Machine struct {
 	mu                   sync.RWMutex
 	pendingKill          pendingControl
 	pendingInput         pendingControl
+	consoleFlag          bool
 	control              controlState // F2-13 FIFO and result store; lock mu before control.mu
 	debugFlag            bool
 	instructionsExecuted uint64

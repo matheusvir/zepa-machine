@@ -12,6 +12,7 @@ func TestKernelLayoutArithmeticAndDisjointRegions(t *testing.T) {
 		{"pcbs", PCBVectorStart, PCBVectorEnd},
 		{"page table", KernelPageTableStart, KernelPageTableEnd},
 		{"bitmap", BitmapStart, BitmapEnd},
+		{"console frame", ConsoleFramePhys, ConsoleFrameEnd},
 		{"stack", KernelStackStart, KernelStackEnd},
 		{"control", ControlRegionStart, ControlRegionEnd},
 		{"image", ImageWindowStart, ImageWindowEnd},

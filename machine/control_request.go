@@ -67,11 +67,11 @@ func (m *Machine) requestControl(slot *pendingControl, payload []byte) error {
 // serviceControlLocked applies at most one control action at the current
 // instruction boundary. The transfer buffer is shared, so one request per safe
 // point keeps payloads from overwriting each other before the kernel handler
-// reads them. Priority follows the existing order, kill before input, and the
-// control FIFO (F2-13) comes last. The FIFO checks its own gates, because a
-// continuation of the transaction in service may run during its operation
-// phase. A result published by that continuation is captured before returning.
-// The caller must hold m.mu.
+// reads them. Priority follows the existing order, kill, then input, then a
+// console wake, and the control FIFO (F2-13) comes last. The FIFO checks its
+// own gates, because a continuation of the transaction in service may run
+// during its operation phase. A result published by that continuation is
+// captured before returning. The caller must hold m.mu.
 func (m *Machine) serviceControlLocked() {
 	if !m.isInterruptEnabled() {
 		return
@@ -88,6 +88,10 @@ func (m *Machine) serviceControlLocked() {
 			m.writeTransferBufferLocked(m.pendingInput.payload)
 			m.pendingInput = pendingControl{}
 			m.exception(inputInt)
+			return
+		case m.consoleFlag:
+			m.consoleFlag = false
+			m.exception(consoleInt)
 			return
 		}
 	}

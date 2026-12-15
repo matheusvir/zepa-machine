@@ -181,9 +181,11 @@ var kernelRelocations = []layoutProbe{
 	{name: "bitmap.extension", anchor: relocationAnchor{"setup", 48}, want: 15, kind: probeImmediate},
 
 	// Kernel stack top, control region base and status record.
-	{name: "stack.top", anchor: relocationAnchor{"setup", 64}, start: 62, want: 0xFFFD0000, kind: probeRegister, register: sp},
-	{name: "control.region.base", anchor: relocationAnchor{"setup", 70}, start: 68, want: 0x3FFD0000, kind: probeRegister, register: w0},
-	{name: "status.physical", anchor: relocationAnchor{"setup", 72}, start: 68, want: 0x3FFD0100, kind: probeRegister, register: w0},
+	// F1-03's console-frame initialization is between bitmap setup and stack
+	// setup, so these ordinals follow the expanded setup sequence on this base.
+	{name: "stack.top", anchor: relocationAnchor{"setup", 98}, start: 96, want: 0xFFFD0000, kind: probeRegister, register: sp},
+	{name: "control.region.base", anchor: relocationAnchor{"setup", 104}, start: 102, want: 0x3FFD0000, kind: probeRegister, register: w0},
+	{name: "status.physical", anchor: relocationAnchor{"setup", 106}, start: 102, want: 0x3FFD0100, kind: probeRegister, register: w0},
 
 	// Executable patches: the bitmap bases after setup. kill no longer builds
 	// one: it passes the target PCB to page_release, which repeats the
@@ -1234,5 +1236,37 @@ func TestKernelControlSnapshotStability(t *testing.T) {
 		if afterRegs[reg] != beforeRegs[reg] {
 			t.Fatalf("register %d changed: %#x -> %#x", reg, beforeRegs[reg], afterRegs[reg])
 		}
+	}
+}
+
+// TestKernelConsoleIntDispatch raises cause 6 from the idle loop
+// (running_pid = -1) and checks that exception_supervisor reaches console_int
+// through console_dispatch instead of the invalid-cause panic, and that the
+// handler continues into schedule, which returns to the idle loop when no
+// process is ready. The console frame is mapped and empty, so the reader wake
+// (TestConsoleTransportReaderWake) finds nothing to wake.
+func TestKernelConsoleIntDispatch(t *testing.T) {
+	f := newKernelFixture(t)
+	f.identityPCBPages(0, 1)
+	f.mapKernel(uint32(ConsoleFramePhys))
+	f.put(uint32(GlobalAddress(GlobalMaxProcessesOffset)), 2)
+	f.put(uint32(GlobalAddress(GlobalRunningPIDOffset)), 0xFFFFFFFF)
+	f.enterException(consoleInt, "console_int", controlExceptionSteps)
+
+	s := f.runner("console_int escaped kernel")
+	toSchedule := kernelBoundary + f.labels["schedule"]
+	s.runBudget("console_int", controlScheduleSteps, "console_int step budget", func(_ Instruction, _ uint32) bool {
+		return f.m.registers[pc] == toSchedule
+	})
+
+	idle := kernelBoundary + f.labels["loop"]
+	s.runBudget("schedule", controlScheduleSteps, "schedule step budget", func(_ Instruction, _ uint32) bool {
+		return f.m.registers[pc] == idle
+	})
+	if got := f.get(uint32(GlobalAddress(GlobalRunningPIDOffset))); got != 0xFFFFFFFF {
+		t.Fatalf("running_pid = %#x, want -1 with no ready process", got)
+	}
+	if !f.m.isInterruptEnabled() {
+		t.Fatal("idle loop entered with interrupts disabled: the next console wake could not arrive")
 	}
 }
