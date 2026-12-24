@@ -145,6 +145,44 @@ kill(running_pid)
   MRET //make sure to make EPC point to the instruction before what it currently is
 ```
 
+## console_int()
+Cause 6, raised at a safe point after the host enqueued console input or set
+EOF. The dispatch for it (`console_dispatch`) is appended at the end of the
+kernel so no existing label moves; an unknown cause still panics there.
+```
+pending = con_in_pending()           // one CON_IN_HEAD snapshot
+flags = con_in_flags()
+if pending > 1024: schedule()        // corrupt counters wake nobody
+reads = count of LF in the pending bytes
+if pending > 0 and the last pending byte != LF: reads++   // partial line
+if flags.EOF: reads++                // one read returns 0
+for pid in 0 .. MAX_PROCESSES-1 while reads > 0:
+  if pcb_v[pid].flags & 0x3F == 0x31:  // mapped, not zombie, not is_waiting,
+                                       // blocked, console_wait
+    pcb_v[pid].console_wait = 0
+    pcb_v[pid].scheduler_state = ready
+    reads--
+schedule()
+```
+At most one reader is woken per read that can return without blocking.
+Wait-blocked, zombie, unmapped, ready and running PCBs are never written, and
+the console frame is only read. A woken reader restarts `read` (see
+`con_block_reader`), so a reader that finds its input already taken blocks
+again; a reader marked ready but not yet run still counts as served, which can
+only wake one reader too many, never strand one.
+
+## con_block_reader()
+Called by `read` (F1-06) when `con_in_pending() == 0` and `CON_IN_FLAGS.EOF`
+is clear, after `exception_supervisor` saved the context. Never returns.
+```
+pcb_v[running_pid].pc -= 4               // back to the SYSCALL: read restarts
+pcb_v[running_pid].scheduler_state = blocked
+pcb_v[running_pid].console_wait = 1      // PCB flags bit 5
+schedule()
+```
+`is_waiting` (bit 2) belongs to `wait` and is left alone. Only `console_int`
+clears `console_wait`; a PCB slot reused by `fork`/`input` gets fresh flags.
+
 # Syscall handlers
 
 ## fork() - ID 0
@@ -684,6 +722,67 @@ exec-failed sequence, exec-failed is the pending event.
 Cost: 45 instructions on success, 24 on a busy slot, measured by
 `TestKernelEventPublish`.
 
+## Console ring primitives (F1-05)
+**return address is on W8 (return with JMPR W8); result on W9**
+
+Kernel side of the console block (`#48` §3.2) at kernel virtual `0xF012A000`.
+Both rings hold 1024 bytes with monotonic 32-bit `head`/`tail` counters: the
+byte index is `counter & 0x3FF`, empty is `head == tail`, full is
+`head - tail == 1024`. The TUI produces `CON_IN` and consumes `CON_OUT`
+through the machine accessors. A producer stores the bytes before it advances
+`head`; a consumer copies the bytes before it advances `tail`. There is no
+second queue. `read`/`write` (F1-06, F1-07) and the console wake call these;
+they do not copy them.
+
+Execution preconditions: kernel mode, MMU enabled, interrupts disabled, and
+for `con_in_pop`/`con_out_push` SP on a mapped kernel stack with at least 20
+free bytes and a caller buffer that is mapped for the whole count (the kernel
+has no nested exception handling).
+
+Preserved: W0-W4, W8, K0, K1, UPTR, KPTR, SP, ECR, ESA, ESR, EPC, EFA and the
+SR bits other than the comparison flags. Clobbered: W5, W6, W7, W9 and the
+comparison flags.
+
+| Helper | In | Out (W9) | Stores |
+|---|---|---|---|
+| `con_in_pending` | — | `CON_IN_HEAD - CON_IN_TAIL` | none |
+| `con_in_flags` | — | `CON_IN_FLAGS` (bit 0 `EOF`, bit 1 `DATA`, bit 2 `ATTACHED`) | none |
+| `con_in_pop` | W7 = destination, W6 = max | bytes copied | the bytes, then `CON_IN_TAIL` |
+| `con_out_free` | — | `1024 - (CON_OUT_HEAD - CON_OUT_TAIL)`, 0 if the counters claim more than 1024 used | none |
+| `con_out_push` | W7 = source, W6 = length | length, or `-3` (`ENOSPC`) | the bytes, then `CON_OUT_HEAD`; on `-3` only `CON_OUT_FLAGS` |
+
+```
+con_in_pop(dst, max):
+  head = CON_IN_HEAD                 // read once
+  n = 0
+  while n < max and tail + n != head:
+    b = CON_IN_BUF[(tail + n) & 0x3FF]
+    dst[n] = b; n++
+    if b == LF: break                // one line per call, LF included
+  if n != 0: CON_IN_TAIL = tail + n  // after the last byte
+  return n
+
+con_out_push(src, length):
+  used = CON_OUT_HEAD - CON_OUT_TAIL
+  if used > 1024 or length > 1024 - used:
+    CON_OUT_FLAGS |= OVERFLOW        // diagnostic; the kernel never clears it
+    return -3                        // nothing copied, head unchanged
+  for i in 0 .. length-1: CON_OUT_BUF[(head + i) & 0x3FF] = src[i]
+  if length != 0: CON_OUT_HEAD = head + length   // the publication: last store
+  return length
+```
+`con_in_pop` leaves bytes the TUI publishes during the call for the next
+call, and a call that copies nothing stores nothing (max 0 is not EOF; EOF is
+`con_in_pending == 0` with `EOF` set). The 512-byte `MAX_XFER` cap, the
+`EINVAL`/`EFAULT` checks and the buffer header belong to the syscalls.
+`con_out_free` and `con_out_push` treat a tail that moved past head as a full
+ring, so a host bug can never make the kernel overwrite undrained output.
+`CON_IN_FLAGS` is TUI-owned and the kernel never writes it.
+
+Cost: `con_in_pop` 43 instructions plus about 18 per byte (1024 bytes: 18480);
+`con_out_push` 52 plus about 13 per byte, 45-48 on a refusal. Measured by
+`TestKernelConsoleRings`.
+
 ## schedule()
 ```
 clock_interrupt_count = 0
@@ -824,6 +923,7 @@ Take caution when using these addresses: kernel virtual addresses are the physic
 - **pcb_vector**: 0x4024 (PCB `pid` at `0x4024 + pid * 0x300050`)
 - **kernel_page_table**: 0x30009024 (`0x100000` bytes; maps kernel page `0xC0000 + i` to frame `i` for `i` in `[0, 0x40000)`)
 - **bitmap**: 0x30109024 (frame `f` at word `0x30109024 + (f / 32) * 4`, bit `f % 32`)
+- **console_frame**: physical `[0x3012A000, 0x3012B000)`, virtual `0xF012A000` (4 KiB; frame `0x3012A`, bitmap word `0x3010F048` mask `0x00000400`; 1024-byte rings per `#48` §3.2)
 - **kernel stack**: physical `[0x3FFC0000, 0x3FFD0000)`, virtual `[0xFFFC0000, 0xFFFD0000)`, 64 KB
 
 ### Kernel stack
@@ -843,5 +943,7 @@ Each construction therefore uses a high half one larger than the address suggest
 |---|---|---|---|
 | `0x30009024` (KPTR) | `#0x3001` | `#0x9024` | `0x30010000 - 0x6FDC = 0x30009024` |
 | `0x30109024` (bitmap) | `#0x3011` | `#0x9024` | `0x30110000 - 0x6FDC = 0x30109024` |
+| `0x3010F048` (console bitmap word) | `#0x3011` | `#0xF048` | `0x30110000 - 0x0FB8 = 0x3010F048` |
+| `0x3012A000` (console frame) | `#0x3013` | `#0xA000` | `0x30130000 - 0x6000 = 0x3012A000` |
 
 Any other low half in `[0x8000, 0xFFFF]` needs the same `+1` on the high half.

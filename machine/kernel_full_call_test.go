@@ -67,11 +67,11 @@ func (st fullCallState) restore(m *Machine) {
 	c, p, s := fullStateRanges()
 	copy(m.memory[c[0]:c[1]], st.control)
 	copy(m.memory[p[0]:p[1]], st.ptes)
-	putPhysWord(m, uint32(GlobalAddress(GlobalMemorySizeOffset)), st.memSize)
+	putFullCallPhysWord(m, uint32(GlobalAddress(GlobalMemorySizeOffset)), st.memSize)
 	copy(m.memory[s[0]:s[1]], st.stack)
 }
 
-func putPhysWord(m *Machine, addr, value uint32) {
+func putFullCallPhysWord(m *Machine, addr, value uint32) {
 	binary.LittleEndian.PutUint32(m.memory[addr:addr+4], value)
 }
 
@@ -171,7 +171,7 @@ func setFullDescriptorValid(m *Machine, valid uint32) {
 // windowPTEAddr is the physical address of the KPTR word that maps window page i.
 func windowPTEAddr(i uint32) uint32 { return asmKPTR + (fullWindowFrame+i)*4 }
 
-func setWindowPTE(m *Machine, i, pte uint32) { putPhysWord(m, windowPTEAddr(i), pte) }
+func setWindowPTE(m *Machine, i, pte uint32) { putFullCallPhysWord(m, windowPTEAddr(i), pte) }
 
 // prepareFullImage publishes a host bootstrap with Ready = 1, an image of the
 // given payload length with recognisable bytes, and a valid descriptor.

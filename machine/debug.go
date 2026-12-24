@@ -136,6 +136,8 @@ func exceptionName(ecr uint32) string {
 		return "fault"
 	case 5:
 		return "page_fault"
+	case 6:
+		return "console"
 	default:
 		return "unknown"
 	}
