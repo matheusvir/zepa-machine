@@ -154,6 +154,7 @@ type Machine struct {
 	pendingKill          pendingControl
 	pendingInput         pendingControl
 	consoleFlag          bool
+	control              controlState // F2-13 FIFO and result store; lock mu before control.mu
 	debugFlag            bool
 	instructionsExecuted uint64
 	totalCycles          uint64
@@ -592,11 +593,14 @@ func (m *Machine) Boot() {
 			select {
 			case <-m.StepChan:
 			case <-m.controlWake:
-				// Control-only wakeup at a stopped CPU: service pending control
-				// if this instruction boundary is a safe point, without
-				// executing a guest instruction. The coordinator is not waiting
-				// on DoneChan here, so none is sent.
+				// Control-only wakeup at a stopped CPU: capture a record that
+				// a full host store left in its mailbox (a reader ack may have
+				// made room, F2-13), then service pending control if this
+				// instruction boundary is a safe point, without executing a
+				// guest instruction. The coordinator is not waiting on
+				// DoneChan here, so none is sent.
 				m.mu.Lock()
+				m.captureControlLocked()
 				m.serviceControlLocked()
 				m.mu.Unlock()
 				continue
@@ -604,7 +608,11 @@ func (m *Machine) Boot() {
 		}
 
 		m.mu.Lock()
-		if m.executeInstructionLocked() && m.isInterruptEnabled() {
+		executed := m.executeInstructionLocked()
+		// Store any result or event this instruction published before the
+		// next instruction can publish again (F2-13).
+		m.captureControlLocked()
+		if executed && m.isInterruptEnabled() {
 			clockCounter++
 			if clockCounter%TIMER_INTERVAL == 0 {
 				m.exception(clockInt)
