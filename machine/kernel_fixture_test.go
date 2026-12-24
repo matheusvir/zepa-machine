@@ -62,6 +62,7 @@ func newKernelFixtureBytes(t *testing.T, memoryBytes int) *kernelFixture {
 	f.mapKernel(uint32(KernelGlobalsStart))         // globals and PCB 0
 	f.mapKernel(uint32(PCBVectorStart) + PCBStride) // PCB 1 header
 	f.mapKernel(uint32(BitmapStart))                // bitmap page, deliberately relocated
+	f.mapKernel(uint32(ControlRegionStart))         // control mailbox used by input_int dispatch
 	// Top page of the kernel stack reservation; handlers push from the
 	// production top 0xFFFD0000, as setup leaves kernel_stack_pointer.
 	f.mapKernel(uint32(KernelStackEnd) - pageSize)
