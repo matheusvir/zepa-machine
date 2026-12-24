@@ -416,10 +416,11 @@ func TestKernelExecTrapSelfTest(t *testing.T) {
 }
 
 // TestKernelDispatchSyscallIDs runs syscall_int on the compact fixture: IDs
-// 0-4 keep their handlers, 5 reaches exec, and 6 still takes the
-// invalid-syscall path (saved W9 = -1, then schedule).
+// 0-4 keep their handlers, 5 reaches exec, 6 and 7 reach the console handlers
+// (F1-05), and 8 takes the invalid-syscall path (saved W9 = -1, then
+// schedule).
 func TestKernelDispatchSyscallIDs(t *testing.T) {
-	for id, handler := range []string{"fork", "wait", "exit", "getPID", "rele", "exec"} {
+	for id, handler := range []string{"fork", "wait", "exit", "getPID", "rele", "exec", "console_read_handler", "console_write_handler"} {
 		t.Run(handler, func(t *testing.T) {
 			f := newKernelFixture(t)
 			f.put(uint32(GlobalAddress(GlobalRunningPIDOffset)), 0)
@@ -427,11 +428,11 @@ func TestKernelDispatchSyscallIDs(t *testing.T) {
 			f.run("syscall_int", handler, 40)
 		})
 	}
-	t.Run("invalid 6", func(t *testing.T) {
+	t.Run("invalid 8", func(t *testing.T) {
 		f := newKernelFixture(t)
 		f.put(uint32(GlobalAddress(GlobalRunningPIDOffset)), 0)
-		f.put(uint32(PCBVectorStart)+PCBW9Offset, 6)
-		f.m.registers[w9] = 6
+		f.put(uint32(PCBVectorStart)+PCBW9Offset, 8)
+		f.m.registers[w9] = 8
 		f.run("syscall_int", "schedule", 60)
 		if got := f.get(uint32(PCBVectorStart) + PCBW9Offset); got != ^uint32(0) {
 			t.Fatalf("saved W9 = %#x, want -1", got)

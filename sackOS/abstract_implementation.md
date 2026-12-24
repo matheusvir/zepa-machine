@@ -115,7 +115,8 @@ kill(pid)
 ## syscall_int()
 ```
 Jumps to specific handler based on W9:
-  0 fork, 1 wait, 2 exit, 3 getPID, 4 rele, 5 exec
+  0 fork, 1 wait, 2 exit, 3 getPID, 4 rele, 5 exec,
+  6 console_read, 7 console_write
 any other ID:
   pcb_v[running_pid].w9 = -1
   schedule()
