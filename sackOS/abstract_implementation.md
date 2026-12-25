@@ -387,11 +387,10 @@ The phase never reads the image payload (the validator reads only the window's
 length prefix), never writes image bytes, never resets the saved context and
 never publishes `exec-succeeded` or `exec-failed`.
 
-RequestID 0 means "none". F2-13 allocates RequestIDs only for host requests
-(`Submit` in `machine/control.go`); the syscall trap does not go through that
-allocator yet, so this phase has no RequestID to report. When the trap draws
-from the shared allocator (`machine/control_contract.md`), this call site
-passes the allocated value instead of 0.
+RequestID 0 means "none": RequestIDs belong to host-originated operations
+(`Submit` in `machine/control.go`). Syscall exec runs synchronously in this
+trap handler, takes no request slot, and its records are correlated by PID,
+ImageID and capture order (`machine/control_contract.md`).
 
 `fail(stage, reason)` is `exec_fail_store`: it stores stage and reason in the
 frame, sets K0 = `0xC0000000`, loads the `exec_fail` registers from the frame

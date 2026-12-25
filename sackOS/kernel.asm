@@ -3820,7 +3820,7 @@ exec:
 
   ; 3. Publish exec-started before anything is destroyed.
   MV W2, #0               ; reason 0 (none)
-  MV W3, #0               ; RequestID 0 (none): the trap has no RequestID yet
+  MV W3, #0               ; RequestID 0 (none): syscall exec has no RequestID
   MV W5, #3               ; kind 3: exec-started
   ; MV sign-extends #0xFFFD; the shift drops it: W7 = 0xFFFD0180.
   MV W7, #0xFFFD
