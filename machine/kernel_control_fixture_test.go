@@ -132,7 +132,9 @@ func (p layoutProbe) observe(m *Machine, inst Instruction) uint32 {
 //	0x3FFD0100, the map_page/page_release bitmap patches, and the F2-10
 //	image_validate/event_publish constructions (memory_size global, layout
 //	end 0x40000000, control map 0xFFFD0000, image window 0x3FFE0000 /
-//	0xFFFE0000 and its KPTR offset and first PTE, event slot 0xFFFD0180).
+//	0xFFFE0000 and its KPTR offset and first PTE, event slot 0xFFFD0180),
+//	and the F2-14 exec prologue (running_pid, PCB base and stride, kernel
+//	stack pointer) and exec-started event slot.
 //	kernelNonRelocations: kernel boundary 0xC0000000, KPTR reservation
 //	0x100000 bytes, page-table reservation 0x300000 bytes / 0xC0000 entries,
 //	PCB page-table offset 80, PCB vector cap 256, image payload capacity
@@ -207,6 +209,15 @@ var kernelRelocations = []layoutProbe{
 	{name: "window.virtual.image_validate", anchor: relocationAnchor{"image_validate", 148}, start: 146, want: 0xFFFE0000, kind: probeRegister, register: w2},
 	// F2-10 event_publish: the one legal event slot address. Verify-only.
 	{name: "event.slot.event_publish", anchor: relocationAnchor{"event_publish", 4}, start: 0, want: 0xFFFD0180, kind: probeRegister, register: w9},
+
+	// F2-14 exec prologue: running_pid, PCB base and stride, kernel stack
+	// pointer. Verify-only.
+	{name: "global.running_pid.exec", anchor: relocationAnchor{"exec", 3}, want: 0x4010, kind: probeImmediate},
+	{name: "pcb.stride.exec", anchor: relocationAnchor{"exec", 10}, start: 6, want: 0x300050, kind: probeRegister, register: w2},
+	{name: "pcb.base.exec", anchor: relocationAnchor{"exec", 12}, want: 0x4024, kind: probeImmediate},
+	{name: "global.kernel_stack_pointer.exec", anchor: relocationAnchor{"exec", 18}, want: 0x4018, kind: probeImmediate},
+	// F2-14 exec: the event slot passed to event_publish for exec-started.
+	{name: "event.slot.exec", anchor: relocationAnchor{"exec", 69}, start: 65, want: 0xFFFD0180, kind: probeRegister, register: w7},
 }
 
 // kernelNonRelocations are values that must survive a layout move unchanged.
