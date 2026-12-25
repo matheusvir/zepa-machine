@@ -147,7 +147,7 @@ Five independent word-aligned structures follow:
 |---|---|
 | `+0x100 / 0x20` status | kernel writes after ASM setup: version `+0x00` (1), phase `+0x04`, ready `+0x08` (publish last), reserved `+0x0C..+0x1F` |
 | `+0x120 / 0x20` descriptor | ZEPA loader publishes; controller/handler reader consumes: ImageID `+0x00`, payload length `+0x04`, physical image base `+0x08`, generation `+0x0C`, metadata valid token `+0x10`, metadata ack token `+0x14`, lifecycle Valid (`0`/`1`) `+0x18`, reserved zero `+0x1C` |
-| `+0x140 / 0x20` request | host or syscall-trap ingress publishes; kernel controller consumes: kind `+0x00`, ImageID `+0x04`, PID `+0x08`, v1 flags=0 `+0x0C`, valid token `+0x10`, ack token `+0x14`, RequestID `+0x18`, reserved `+0x1C` |
+| `+0x140 / 0x20` request | host ingress (`Submit`) publishes; kernel controller consumes: kind `+0x00`, ImageID `+0x04`, PID `+0x08`, v1 flags=0 `+0x0C`, valid token `+0x10`, ack token `+0x14`, RequestID `+0x18`, reserved `+0x1C` |
 | `+0x160 / 0x20` result | controller publishes; designated result reader consumes: kind `+0x00`, reason `+0x04`, PID `+0x08`, ImageID `+0x0C`, RequestID `+0x10`, valid token `+0x14`, ack token `+0x18`, termination code `+0x1C` |
 | `+0x180 / 0x20` event | event producer publishes; designated event reader consumes: kind `+0x00`, reason `+0x04`, PID `+0x08`, ImageID `+0x0C`, RequestID `+0x10`, valid token `+0x14`, ack token `+0x18`, reserved `+0x1C` |
 
@@ -193,14 +193,24 @@ are copied into descriptor `Generation`, so gaps are expected.
   host-originated operations, and reads only designated result/event
   streams. ZEPA validates and commits bytes to the protected single image
   window, publishes/owns image identity and lifetime, and publishes the
-  descriptor. Control ingress serializes host and trap requests and allocates
+  descriptor. Control ingress serializes host requests and allocates
   RequestIDs; kernel control consumes the request slot. Process handlers
   produce operation outcomes. The designated result and event readers
   record/handle their records, then explicitly ack their own slot tokens.
 * RequestID is allocated before a request is published. Host `Submit` returns
-  that already-published request's ID. The syscall trap uses the same
-  serialized allocator, preventing collisions. Request ack means accepted,
-  not completed. One logical operation is admitted at a time; the next is
+  that already-published request's ID. Only host-originated operations carry
+  a RequestID. Request ack means accepted, not completed.
+* `SYSCALL #5` runs exec synchronously in the caller's trap handler: it
+  takes no request slot, does not pass through admission, and publishes its
+  events and result with RequestID 0 ("none"). There is no host transaction
+  to close, and records are correlated by PID, ImageID and capture order:
+  exec runs inside one trap handler with interrupts off from `exec-started`
+  to its terminal record, so a PID has at most one exec in flight. Host
+  RequestIDs start at 1, so an exec record never ends a host transaction.
+  Request kind exec (3) stays reserved; no v1 ingress publishes it. This
+  follows xv6 `exec()` and Linux `execve`, which are synchronous and
+  identified by PID (the `sched_process_exec` tracepoint carries the PID,
+  not an operation ID). One logical operation is admitted at a time; the next is
   admitted only after terminal result recording and ack and after event
   handling/backpressure permits it.
 * Result is independently published and persists by RequestID (and the
@@ -299,18 +309,18 @@ new for its own slot.
    it and acknowledges token 22. The init-created event is independently
    published and handled/acked (for example event `valid=2, ack=1`, then
    `ack=2`). Only after the result is acknowledged and event handling has
-   drained may exec be admitted.
-3. **Exec request 43.** The producer publishes exec for PID 8/ImageID 7
-   (request `valid=13, ack=12`); acceptance is acknowledged with token 13.
-   While the operation holds its image reference, image 7 remains immutable.
-   The controller publishes `exec-started` with RequestID 43 and event
+   drained may another host operation be admitted.
+3. **Exec by PID 8.** PID 8's bootstrap issues `SYSCALL #5` with ImageID 7
+   in W8. Exec runs in that trap handler and takes no request slot or
+   RequestID. While the handler holds its image reference, image 7 remains
+   immutable. It publishes `exec-started` with RequestID 0 and event
    `valid=3, ack=2`; the event reader has not yet acknowledged token 3.
    Exec then fails for insufficient frames: the durable result is
-    `exec-failed`, reason `no-frames` (3), PID 8, ImageID 7, RequestID 43,
+    `exec-failed`, reason `no-frames` (3), PID 8, ImageID 7, RequestID 0,
     termination code 3, published independently as result
     `valid=23, ack=22`. If failure cleanup removes PID 8's PCB, this result
-    remains available by RequestID 43 and ImageID 7; it does not depend on the
-    PCB. The result reader records and acknowledges token 23 even while the
+    remains identifiable by PID 8, ImageID 7 and its order after
+    `exec-started`; it does not depend on the PCB. The result reader records and acknowledges token 23 even while the
     started event remains unacknowledged.
 4. The terminal `exec-failed` event cannot overwrite the unacknowledged
    `exec-started` event. Its one bounded pending-event entry is retained
@@ -320,8 +330,7 @@ new for its own slot.
    pending terminal event into the slot (`valid=4, ack=3`). The reader then
    handles and acknowledges terminal token 4 (`ack=4`). Only after the
    terminal result has been recorded and acked **and** event backpressure has
-   drained (as well as the request acceptance ack) can another operation be
-   admitted. The image reference is released when the operation/readers no
+   drained can another operation be admitted. The image reference is released when the operation/readers no
    longer hold it; descriptor ack alone never authorized replacement.
 
 This trace specifies contract ordering and ownership only. It does not claim
@@ -349,8 +358,8 @@ window until that reader releases its reference.
 If admitted load B fails at source read, assembly, validation, or storage,
 its load-failed result is recorded and acknowledged, and there is no valid
 ImageID—not A and not B. After the active load's terminal result/event gates
-allow another operation, an init(A) or exec(A) request is rejected as
-unavailable. If a prior reader still pins A's bytes, those bytes remain
+allow another operation, an init(A) request or an exec(A) trap is rejected
+as unavailable. If a prior reader still pins A's bytes, those bytes remain
 immutable until it finishes, but they are not available as a valid image; no
 multi-image store is implied. A failure before the pinned reader releases
 must leave A's bytes unchanged; storage/reuse cannot begin until release.
