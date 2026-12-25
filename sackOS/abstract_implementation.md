@@ -387,9 +387,11 @@ The phase never reads the image payload (the validator reads only the window's
 length prefix), never writes image bytes, never resets the saved context and
 never publishes `exec-succeeded` or `exec-failed`.
 
-RequestID 0 means "none": the request/result slots and the RequestID
-allocator shared by trap and host requests belong to F2-13, which replaces the
-value at this call site.
+RequestID 0 means "none". F2-13 allocates RequestIDs only for host requests
+(`Submit` in `machine/control.go`); the syscall trap does not go through that
+allocator yet, so this phase has no RequestID to report. When the trap draws
+from the shared allocator (`machine/control_contract.md`), this call site
+passes the allocated value instead of 0.
 
 `fail(stage, reason)` is `exec_fail_store`: it stores stage and reason in the
 frame, sets K0 = `0xC0000000`, loads the `exec_fail` registers from the frame
@@ -440,11 +442,11 @@ that. `exec-started` was published for stages 3 and 4, not for 1 and 2. The
 frame holds the same values.
 
 Until F2-22 replaces it, `exec_fail` is a labeled self-jump, like
-`kill_cleanup_panic`. Until F2-16 publishes the host bootstrap, a production
-boot leaves the bootstrap magic at 0, so validation stops at check 2 and a
-production `SYSCALL #5` halts the kernel at `exec_fail` with stage 1, reason 5
-(invalid-layout). Interrupts stay off there, so TUI `kill` and `input`
-requests stay pending.
+`kill_cleanup_panic`. Since F2-16 the host publishes the bootstrap with
+Ready = 1, but no image descriptor is published until F2-17, so validation
+stops at check 7 and a production `SYSCALL #5` halts the kernel at
+`exec_fail` with stage 1, reason 2 (image-unavailable). Interrupts stay off
+there, so TUI `kill` and `input` requests stay pending.
 
 ### Cost
 Measured by `TestKernelExecPreparation` and `TestKernelExecRelease` on the
@@ -666,9 +668,10 @@ covers is known to map to its own frame. Pages past the image are not checked.
 The validator ignores the descriptor tokens on purpose: in F2-01, a descriptor ack
 only confirms that the metadata was consumed, and readers require Valid = 1 either way.
 
-Until F2-16 publishes the host bootstrap, a production boot leaves the whole
-bootstrap at 0, magic included, so every validation stops at check 2 and
-returns 5.
+Since F2-16 the host publishes the bootstrap (magic, version, Ready = 1)
+before boot, and setup publishes the kernel status, so checks 1-6 pass on a
+production boot with at least 1 GiB of backing. Until F2-17 publishes an image
+descriptor, every validation stops at check 7 and returns 2.
 
 Cost: 336 instructions in the worst case (a 65532-byte image, 16 mapping
 iterations), measured by `TestKernelImageValidate`.

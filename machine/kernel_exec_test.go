@@ -634,6 +634,10 @@ func TestKernelExecRejections(t *testing.T) {
 	}{
 		{name: "mismatched ImageID", request: 9,
 			want: execFrameWant{stage: execStageValidation, reason: uint32(ReasonImageUnavailable)}},
+		// The production state since F2-16: the host bootstrap is published and
+		// ready, but nothing publishes an image descriptor yet.
+		{name: "no image published", request: execValidID, mutate: func(m *Machine) { setFullDescriptorValid(m, 0) },
+			want: execFrameWant{stage: execStageValidation, reason: uint32(ReasonImageUnavailable)}},
 		{name: "host not ready", request: execValidID, mutate: func(m *Machine) { setFullHostReady(m, 0) },
 			want: execFrameWant{stage: execStageValidation, reason: uint32(ReasonImageUnavailable)}},
 		{name: "misaligned length", request: execValidID, mutate: func(m *Machine) { putFullControl(m, ctrlLengthWord, 130) },
