@@ -426,6 +426,27 @@ input_int:
     MV W0, #16
     SHL K0, K0, W0
 
+    ; F2-15: a pending typed RequestInit uses the same exception entry, but
+    ; does not read or overwrite the legacy transfer buffer.
+    MV W0, #0xFFFD
+    MV W1, #16
+    SHL W0, W0, W1                 ; W0 = control map virtual base
+    MV W1, #0x140
+    ADD W0, W0, W1                 ; W0 = request record
+    MV W1, #0x10
+    ADD W1, W0, W1
+    LOAD W2, W1                    ; W2 = request.valid_token
+    MV W1, #0x14
+    ADD W1, W0, W1
+    LOAD W3, W1                    ; W3 = request.ack_token
+    CMP W2, W3
+    BEQ input_legacy
+    LOAD W1, W0                    ; W1 = request.kind
+    MV W2, #2                      ; RequestInit
+    CMP W1, W2
+    BEQ init_int
+
+    input_legacy:
     ; Get buffer_input_size from buffer
     ; BUFFER_START = VIRTUAL_MEMORY_LIMIT - BUFFER_SIZE
     MV W3, #0                      ; W3 = VIRTUAL_MEMORY_LIMIT
@@ -739,6 +760,487 @@ input_int:
         JUMP schedule
 
 
+; F2-15: create the root intermediate process for a typed RequestInit.
+; The PCB stays unmapped/unready until its page table is clean, its bootstrap
+; page is zeroed and copied, and its initial context is complete.
+init_int:
+    ; Use the reserved kernel stack. Locals at SP+0..20:
+    ;   PCB base, bootstrap length, failure reason, PID, ImageID, RequestID.
+    MV W0, #0x4018
+    ADD W0, K0, W0
+    LOAD SP, W0
+    MV W1, #4
+    MV W0, #0xFFFD
+    MV W2, #16
+    SHL W0, W0, W2
+    MV W2, #0x140
+    ADD W0, W0, W2                 ; W0 = request record
+
+    MV W2, #0x18
+    ADD W3, W0, W2
+    LOAD W3, W3                     ; W3 = RequestID
+    SUB SP, SP, W1
+    STORE W3, SP                    ; local RequestID
+    MV W2, #4
+    ADD W3, W0, W2
+    LOAD W3, W3                     ; W3 = ImageID
+    SUB SP, SP, W1
+    STORE W3, SP                    ; local ImageID
+    MV W3, #-1
+    SUB SP, SP, W1
+    STORE W3, SP                    ; local PID = none
+    MV W3, #0
+    SUB SP, SP, W1
+    STORE W3, SP                    ; local failure reason
+    SUB SP, SP, W1
+    STORE W3, SP                    ; local bootstrap length
+    SUB SP, SP, W1
+    STORE W3, SP                    ; local PCB base
+
+    ; Consume the request mailbox only after reading its full-width identity.
+    MV W2, #0x10
+    ADD W3, W0, W2
+    LOAD W3, W3                     ; W3 = valid token
+    MV W2, #0x14
+    ADD W4, W0, W2
+    LOAD W6, W4                     ; W6 = ack token, W4 = ack address
+    MV W2, #0
+    CMP W3, W2
+    BEQ init_bad_request
+    CMP W3, W6
+    BEQ init_bad_request
+    STORE W3, W4                    ; acknowledge accepted request
+
+    ; Request v1 requires PID, flags and reserved words to be zero.
+    MV W2, #8
+    ADD W4, W0, W2
+    LOAD W4, W4
+    MV W2, #0
+    CMP W4, W2
+    BEQ #2
+    JUMP init_bad_request
+    MV W2, #0x0C
+    ADD W4, W0, W2
+    LOAD W4, W4
+    MV W2, #0
+    CMP W4, W2
+    BEQ #2
+    JUMP init_bad_request
+    MV W2, #0x1C
+    ADD W4, W0, W2
+    LOAD W4, W4
+    MV W2, #0
+    CMP W4, W2
+    BEQ #2
+    JUMP init_bad_request
+    MV W2, #20
+    ADD W4, SP, W2
+    LOAD W4, W4                     ; RequestID must identify a transaction
+    MV W2, #0
+    CMP W4, W2
+    BGT #2
+    JUMP init_bad_request
+
+    ; PhaseInitializing blocks admission until the terminal record is published.
+    MV W0, #0xFFFD
+    MV W2, #16
+    SHL W0, W0, W2
+    MV W2, #0x104
+    ADD W0, W0, W2
+    MV W2, #3
+    STORE W2, W0
+
+    ; image_validate checks host/kernel readiness, the descriptor and the
+    ; complete image mapping. It does not copy the image into this process.
+    MV W2, #16
+    ADD W9, SP, W2
+    LOAD W9, W9                     ; W9 = full ImageID
+    MV W2, #4
+    ADD W8, PC, W2
+    JUMP image_validate
+    init_image_validate_return:
+    MV W2, #0
+    CMP W9, W2
+    BEQ init_validate_bootstrap
+    JUMP init_failure               ; W9 is a DiagnosticReason
+
+    init_validate_bootstrap:
+    ; Validate the F2-16 executable bootstrap metadata before reading its bytes.
+    MV W0, #0xFFFD
+    MV W2, #16
+    SHL W0, W0, W2                  ; W0 = control map virtual base
+    MV W2, #8
+    ADD W3, W0, W2
+    LOAD W3, W3                     ; capabilities must be zero in v1
+    MV W2, #0
+    CMP W3, W2
+    BEQ init_bootstrap_control_base
+    MV W9, #5
+    JUMP init_failure
+
+    init_bootstrap_control_base:
+    MV W2, #0x10
+    ADD W3, W0, W2
+    LOAD W3, W3
+    MV W2, #0x3FFD
+    MV W4, #16
+    SHL W2, W2, W4
+    CMP W3, W2
+    BEQ init_bootstrap_image_base
+    MV W9, #5
+    JUMP init_failure
+
+    init_bootstrap_image_base:
+    MV W2, #0x14
+    ADD W3, W0, W2
+    LOAD W3, W3
+    MV W2, #0x3FFE
+    MV W4, #16
+    SHL W2, W2, W4
+    CMP W3, W2
+    BEQ init_bootstrap_buffer_base
+    MV W9, #5
+    JUMP init_failure
+
+    init_bootstrap_buffer_base:
+    MV W2, #0x18
+    ADD W3, W0, W2
+    LOAD W3, W3
+    MV W2, #0x3FFF
+    MV W4, #16
+    SHL W2, W2, W4
+    CMP W3, W2
+    BEQ init_bootstrap_length
+    MV W9, #5
+    JUMP init_failure
+
+    init_bootstrap_length:
+    MV W2, #0x1C
+    ADD W3, W0, W2
+    LOAD W3, W3                     ; W3 = executable bootstrap length
+    MV W2, #0
+    CMP W3, W2
+    BEQ init_invalid_bootstrap
+    MV W2, #256
+    CMP W3, W2
+    BGT init_invalid_bootstrap
+    MV W2, #3
+    AND W4, W3, W2
+    MV W2, #0
+    CMP W4, W2
+    BEQ init_bootstrap_length_valid
+
+    init_invalid_bootstrap:
+    MV W9, #5
+    JUMP init_failure
+
+    init_bootstrap_length_valid:
+    MV W2, #4
+    ADD W2, SP, W2
+    STORE W3, W2                    ; save length across PCB search/helpers
+
+    ; MAX_PROCESSES is bounded by the fixed PCB vector.
+    MV W5, #0x4000
+    ADD W5, K0, W5
+    LOAD W5, W5
+    MV W6, #256
+    CMP W5, W6
+    BGT init_invalid_layout
+    MV W6, #0
+    CMP W5, W6
+    BGT init_find_pcb
+    MV W9, #4
+    JUMP init_failure               ; no PCB slots configured
+
+    init_find_pcb:
+    MV W4, #0                       ; PID
+    init_find_pcb_loop:
+    CMP W4, W5
+    BLT init_check_pcb
+    MV W9, #4
+    JUMP init_failure               ; no free PCB
+
+    init_check_pcb:
+    MV W1, #0x30
+    MV W2, #16
+    SHL W1, W1, W2
+    MV W2, #0x50
+    ADD W1, W1, W2                 ; W1 = PCB stride
+    MUL W2, W4, W1
+    MV W1, #0x4024
+    ADD W7, K0, W1
+    ADD W7, W7, W2                 ; W7 = pcb_v[pid]
+    MV W1, #72
+    ADD W6, W7, W1
+    LDB W6, W6
+    MV W1, #1
+    AND W6, W6, W1
+    MV W1, #0
+    CMP W6, W1
+    BEQ init_reserve_pcb
+    MV W1, #1
+    ADD W4, W4, W1
+    JUMP init_find_pcb_loop
+
+    init_reserve_pcb:
+    MV W1, #12
+    ADD W2, SP, W1
+    STORE W4, W2                    ; save PID
+    STORE W7, SP                    ; save PCB base
+
+    ; Reuse the kernel's checked release path to remove any residual user PTEs.
+    MV W1, #80
+    ADD W6, W7, W1
+    MV W1, #4
+    ADD W8, PC, W1
+    JUMP page_release
+    init_page_release_return:
+    MV W1, #0
+    CMP W9, W1
+    BEQ init_prepare_pcb
+    JUMP init_invalid_layout
+
+    init_invalid_layout:
+    MV W9, #5
+    JUMP init_failure
+
+    init_prepare_pcb:
+    LOAD W7, SP                     ; W7 = reserved PCB base
+    MV W0, #-1
+    STORE W0, W7                    ; parent_pid = -1
+    MV W1, #4
+    ADD W2, W7, W1
+    STORE W0, W2                    ; child = -1
+    MV W1, #8
+    ADD W2, W7, W1
+    STORE W0, W2                    ; previous sibling = -1
+    MV W1, #12
+    ADD W2, W7, W1
+    STORE W0, W2                    ; next sibling = -1
+    MV W1, #16
+    ADD W2, W7, W1
+    STORE W0, W2                    ; status address = -1
+
+    ; Reset all ten saved registers. W8 is filled with ImageID below.
+    MV W0, #20
+    ADD W0, W7, W0
+    MV W1, #0
+    MV W2, #10
+    init_zero_registers:
+    STORE W1, W0
+    MV W3, #4
+    ADD W0, W0, W3
+    MV W3, #1
+    SUB W2, W2, W3
+    MV W3, #0
+    CMP W2, W3
+    BGT init_zero_registers
+
+    MV W1, #16
+    ADD W2, SP, W1
+    LOAD W2, W2                     ; W2 = ImageID
+    MV W1, #52
+    ADD W0, W7, W1
+    STORE W2, W0                    ; initial W8 = complete ImageID
+    MV W1, #60
+    ADD W0, W7, W1
+    MV W2, #0
+    STORE W2, W0                    ; PC = 0
+    MV W2, #0xC000
+    MV W3, #16
+    SHL W2, W2, W3
+    MV W1, #64
+    ADD W0, W7, W1
+    STORE W2, W0                    ; SP = user memory limit
+    MV W2, #56
+    MV W1, #68
+    ADD W0, W7, W1
+    STORE W2, W0                    ; SR = user + interrupts + MMU
+    MV W1, #76
+    ADD W0, W7, W1
+    MV W2, #0
+    STORE W2, W0                    ; pages_used = 0 after page_release
+
+    ; Set UPTR to this PCB's page table, then allocate user page zero.
+    MV W1, #80
+    ADD W2, W7, W1
+    SUB UPTR, W2, K0
+    MV W9, #0
+    MV W1, #4
+    ADD W8, PC, W1
+    JUMP map_page
+    init_map_page_return:
+    MV W1, #0
+    CMP W9, W1
+    BEQ init_zero_user_page
+    MV W9, #3
+    JUMP init_failure               ; no free frames
+
+    init_zero_user_page:
+    MV W0, #0
+    MV W1, #4096
+    MV W2, #4
+    MV W3, #0
+    init_zero_user_page_loop:
+    STORE W3, W0
+    ADD W0, W0, W2
+    CMP W0, W1
+    BLT init_zero_user_page_loop
+
+    ; Copy only the F2-16 bootstrap bytes from control+0x200. The destination
+    ; is virtual page zero through UPTR; the image window and transfer buffer
+    ; are never used as this copy's source or destination.
+    MV W0, #0                       ; destination offset
+    MV W1, #4
+    ADD W2, SP, W1
+    LOAD W1, W2                     ; bootstrap length
+    MV W2, #0xFFFD
+    MV W3, #16
+    SHL W2, W2, W3
+    MV W3, #0x200
+    ADD W2, W2, W3                  ; source = control+0x200
+    MV W3, #4
+    init_copy_bootstrap_loop:
+    CMP W0, W1
+    BEQ init_bootstrap_copied
+    LOAD W4, W2
+    STORE W4, W0
+    ADD W0, W0, W3
+    ADD W2, W2, W3
+    JUMP init_copy_bootstrap_loop
+
+    init_bootstrap_copied:
+    ; Final publication point: the PCB becomes visible to schedule only now.
+    LOAD W7, SP
+    MV W0, #9
+    MV W1, #72
+    ADD W1, W7, W1
+    STRB W0, W1                    ; mapped + ready, last PCB state store
+    MV W0, #0xFFFD
+    MV W2, #16
+    SHL W0, W0, W2
+    MV W2, #0x104
+    ADD W0, W0, W2
+    MV W2, #1
+    STORE W2, W0                   ; PhaseReady
+
+    ; Publish init-created event before the terminal result.
+    MV W5, #1
+    MV W1, #12
+    ADD W0, SP, W1
+    LOAD W0, W0                    ; PID
+    MV W1, #16
+    ADD W2, SP, W1
+    LOAD W1, W2                    ; ImageID
+    MV W2, #0                      ; reason
+    MV W3, #20
+    ADD W4, SP, W3
+    LOAD W3, W4                    ; RequestID
+    MV W6, #0xFFFD
+    MV W4, #16
+    SHL W6, W6, W4
+    MV W4, #0x180
+    ADD W7, W6, W4
+    MV W4, #4
+    ADD W8, PC, W4
+    JUMP event_publish
+    init_success_event_return:
+
+    MV W5, #3                      ; ResultInitCreated
+    MV W1, #12
+    ADD W0, SP, W1
+    LOAD W0, W0                    ; PID
+    MV W1, #16
+    ADD W2, SP, W1
+    LOAD W1, W2                    ; ImageID
+    MV W2, #0                      ; reason
+    MV W3, #20
+    ADD W4, SP, W3
+    LOAD W3, W4                    ; RequestID
+    MV W4, #0                      ; termination code
+    MV W6, #0xFFFD
+    MV W9, #16
+    SHL W6, W6, W9
+    MV W9, #0x160
+    ADD W7, W6, W9
+    MV W9, #4
+    ADD W8, PC, W9
+    JUMP result_publish
+    init_success_result_return:
+    JUMP init_schedule
+
+    init_bad_request:
+    ; Release even a malformed pending publication so the request slot cannot
+    ; remain wedged. Result/event identify the transaction, never a PID.
+    MV W2, #0x14
+    ADD W4, W0, W2
+    STORE W3, W4
+    MV W9, #5
+    JUMP init_failure
+
+    init_failure:
+    MV W1, #8
+    ADD W2, SP, W1
+    STORE W9, W2                    ; save DiagnosticReason
+    MV W0, #0xFFFD
+    MV W2, #16
+    SHL W0, W0, W2
+    MV W2, #0x104
+    ADD W0, W0, W2
+    MV W2, #1
+    STORE W2, W0                    ; restore PhaseReady
+
+    MV W5, #2                      ; EventInitFailed
+    MV W0, #-1                      ; no process was published
+    MV W1, #16
+    ADD W2, SP, W1
+    LOAD W1, W2                    ; ImageID
+    MV W2, #8
+    ADD W3, SP, W2
+    LOAD W2, W3                    ; reason
+    MV W3, #20
+    ADD W4, SP, W3
+    LOAD W3, W4                    ; RequestID
+    MV W6, #0xFFFD
+    MV W4, #16
+    SHL W6, W6, W4
+    MV W4, #0x180
+    ADD W7, W6, W4
+    MV W4, #4
+    ADD W8, PC, W4
+    JUMP event_publish
+    init_failure_event_return:
+
+    MV W5, #4                      ; ResultInitFailed
+    MV W0, #-1
+    MV W1, #16
+    ADD W2, SP, W1
+    LOAD W1, W2                    ; ImageID
+    MV W2, #8
+    ADD W3, SP, W2
+    LOAD W2, W3                    ; reason
+    MV W3, #20
+    ADD W4, SP, W3
+    LOAD W3, W4                    ; RequestID
+    MV W4, #0                      ; no process termination code
+    MV W6, #0xFFFD
+    MV W9, #16
+    SHL W6, W6, W9
+    MV W9, #0x160
+    ADD W7, W6, W9
+    MV W9, #4
+    ADD W8, PC, W9
+    JUMP result_publish
+    init_failure_result_return:
+
+    init_schedule:
+    ; Restore the stack top for the next exception before entering the scheduler.
+    MV W0, #0x4018
+    ADD W0, K0, W0
+    LOAD SP, W0
+    JUMP schedule
+
+
 kill_int:
     MV K0, #3
     MV K1, #30
@@ -916,9 +1418,9 @@ fault_int:
 ; exceptions
 
 page_fault_exc:
-    ; ==========================================================
+    ; ===================================================
     ; 1. Verificação de Segurança (Kernel Boundary)
-    ; ==========================================================
+    ; ===================================================
 
     MV W0, #3
     MV W2, #30
@@ -934,9 +1436,9 @@ page_fault_exc:
     BEQ page_fault_kill            ; Se for modo usuário e acessou kernel, mata o processo
 
 page_fault_valid_address:
-    ; ==========================================================
+    ; ===================================================
     ; 2. Cálculo do page_id e chamada do map_page
-    ; ==========================================================
+    ; ===================================================
     ; page_id = EFA >> 12 (Em ZEPA, SHL negativo faz shift right)
     MV W1, #-12
     SHL W9, EFA, W1
@@ -955,9 +1457,9 @@ return_from_map_page:
     BEQ page_fault_clear_page      ; Se sucesso, vai limpar a página
 
 page_fault_kill:
-    ; ==========================================================
+    ; ===================================================
     ; Tratamento de Falha: pcb_v[running_pid].w9 = 3 e kill()
-    ; ==========================================================
+    ; ===================================================
     MV W8, #0x4010
     ADD W8, K0, W8
     LOAD W9, W8      ; W9 = running_pid
@@ -983,9 +1485,9 @@ page_fault_kill:
     JUMP kill                      ; kill(running_pid) - não retorna
 
 page_fault_clear_page:
-    ; ==========================================================
+    ; ===================================================
     ; 3. Limpeza da Página (Zero-fill)
-    ; ==========================================================
+    ; ===================================================
     ; aligned_efa = (EFA >> 12) << 12
     MV W1, #-12
     SHL W2, EFA, W1
@@ -1008,9 +1510,9 @@ page_fault_clear_loop:
     JUMP page_fault_clear_loop
 
 page_fault_restore:
-    ; ==========================================================
+    ; ===================================================
     ; 4. Ajuste do EPC e Restauração de Contexto
-    ; ==========================================================
+    ; ===================================================
     ; O exception_supervisor já salvou os registradores no PCB antes de chamar essa função.
     ; Precisamos subtrair 4 do PC salvo no PCB (offset 60) para re-executar a instrução.
     
@@ -3715,3 +4217,78 @@ con_block_reader:
     STRB W3, W2
 
     JUMP schedule
+
+
+; result_publish(kind, pid, image_id, reason, request_id, termination_code):
+; publish one terminal result into the F2-13 result slot (control +0x160).
+; In:  W7 = result slot virtual address (must be 0xFFFD0160), W5 = kind
+;      (1 load-ok, 2 load-failed, 3 init-created, 4 init-failed,
+;       5 exec-succeeded, 6 exec-failed), W0 = PID, W1 = ImageID,
+;      W2 = reason, W3 = RequestID, W4 = termination code, W8 = continuation.
+; Out: W9 = 0 published, 5 invalid slot, kind or token exhaustion,
+;      6 slot busy (an unacknowledged result is still there).
+; The valid token is the last store. The ack word (+0x18) belongs to the
+; result reader and is never written. Preserves W0-W4, W8, K0, K1, UPTR, KPTR
+; and SP; clobbers W5-W7, W9 and the comparison flags. Uses no stack.
+result_publish:
+  ; MV sign-extends #0xFFFD; the shift drops it: W9 = 0xFFFD0160.
+  MV W9, #0xFFFD
+  MV W6, #16
+  SHL W9, W9, W6
+  MV W6, #0x160
+  ADD W9, W9, W6          ; W9 = result slot virtual (physical 0x3FFD0160)
+  CMP W7, W9
+  BEQ #2
+  JUMP result_publish_invalid
+
+  MV W9, #1
+  CMP W5, W9
+  BLT result_publish_invalid   ; kind 0
+  MV W9, #6
+  CMP W5, W9
+  BGT result_publish_invalid   ; kind above exec-failed
+
+  MV W9, #0x14
+  ADD W6, W7, W9
+  LOAD W6, W6                  ; W6 = current valid token
+  MV W9, #0x18
+  ADD W9, W7, W9
+  LOAD W9, W9                  ; W9 = ack token
+  CMP W6, W9
+  BEQ #2
+  JUMP result_publish_busy     ; never overwrite an unconsumed result
+
+  MV W9, #-1
+  CMP W6, W9
+  BEQ result_publish_invalid  ; wraparound would reuse the "never published" 0
+
+  STORE W5, W7                ; +0x00 kind
+  MV W9, #4
+  ADD W6, W7, W9
+  STORE W2, W6                ; +0x04 reason
+  ADD W6, W6, W9
+  STORE W0, W6                ; +0x08 PID
+  ADD W6, W6, W9
+  STORE W1, W6                ; +0x0C ImageID
+  ADD W6, W6, W9
+  STORE W3, W6                ; +0x10 RequestID
+  MV W9, #0x1C
+  ADD W6, W7, W9
+  STORE W4, W6                ; +0x1C termination code
+  MV W9, #0x14
+  ADD W6, W7, W9
+  LOAD W6, W6
+  MV W9, #1
+  ADD W6, W6, W9
+  MV W9, #0x14
+  ADD W9, W7, W9
+  STORE W6, W9                ; +0x14 valid token: the publication, last store
+  MV W9, #0
+  JMPR W8
+
+  result_publish_invalid:
+    MV W9, #5
+    JMPR W8
+  result_publish_busy:
+    MV W9, #6
+    JMPR W8

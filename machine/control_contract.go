@@ -70,6 +70,7 @@ const (
 	RequestValidTokenOffset uint32 = 0x10
 	RequestAckTokenOffset   uint32 = 0x14
 	RequestIDOffset         uint32 = 0x18
+	RequestReservedOffset   uint32 = 0x1C
 
 	ResultKindOffset            uint32 = 0x00
 	ResultReasonOffset          uint32 = 0x04

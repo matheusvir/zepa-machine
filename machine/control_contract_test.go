@@ -208,6 +208,7 @@ func TestControlRecordStructSizesAndFieldOffsets(t *testing.T) {
 		unsafe.Offsetof(ImageDescriptor{}.Valid) != uintptr(DescriptorValidOffset) ||
 		unsafe.Offsetof(ImageDescriptor{}.Reserved) != uintptr(DescriptorReservedOffset) ||
 		unsafe.Offsetof(ControlRequest{}.RequestID) != uintptr(RequestIDOffset) ||
+		unsafe.Offsetof(ControlRequest{}.Reserved) != uintptr(RequestReservedOffset) ||
 		unsafe.Offsetof(ControlResult{}.TerminationCode) != uintptr(ResultTerminationCodeOffset) ||
 		unsafe.Offsetof(ControlEvent{}.Reserved) != uintptr(EventReservedOffset) {
 		t.Fatal("control struct field offsets differ from wire offsets")

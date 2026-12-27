@@ -69,6 +69,7 @@ func main() {
 		log.Fatalf("control region unavailable: %v", err)
 	}
 	machine.LoadProgram(binaryCode)
+	machine.RegisterKernelInitOperation()
 
 	if err := initializeKernelGlobals(machine.GetMemory(), uint32(timeSlice)); err != nil {
 		log.Fatalf("Initialize kernel globals: %v", err)

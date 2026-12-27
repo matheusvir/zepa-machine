@@ -153,7 +153,7 @@ var kernelRelocations = []layoutProbe{
 	// Nine global words, 0x4000 through 0x4020 in four-byte steps.
 	{name: "global.max_processes", anchor: relocationAnchor{"schedule", 7}, want: 0x4000, kind: probeImmediate},
 	{name: "global.time_slice", anchor: relocationAnchor{"clock_int", 8}, want: 0x4004, kind: probeImmediate},
-	{name: "global.buffer_size", anchor: relocationAnchor{"input_int", 4}, want: 0x4008, kind: probeImmediate},
+	{name: "global.buffer_size", anchor: relocationAnchor{"input_legacy", 1}, want: 0x4008, kind: probeImmediate},
 	{name: "global.memory_size", anchor: relocationAnchor{"map_page", 9}, want: 0x400C, kind: probeImmediate},
 	{name: "global.running_pid", anchor: relocationAnchor{"schedule", 15}, want: 0x4010, kind: probeImmediate},
 	{name: "global.clock_count", anchor: relocationAnchor{"schedule", 3}, want: 0x4014, kind: probeImmediate},
