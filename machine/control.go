@@ -13,8 +13,8 @@ import (
 // Host code submits typed requests with Submit. The CPU owner admits them one
 // at a time, in FIFO order, at safe points; the admitted request is the single
 // control transaction in service until a result carrying its RequestID is
-// captured. Operation kinds (load, init) are plugged in by later tasks through
-// ControlOperation; this file implements no process service.
+// captured. Process services are registered through ControlOperation; this
+// file provides the FIFO and publication infrastructure.
 //
 // After every instruction the CPU owner captures the result and event
 // mailboxes: a record whose valid token differs from its ack is copied into a
@@ -155,6 +155,33 @@ func (tx *ControlTransaction) PublishResultLocked(result ControlResult) error {
 	m.putControlWordLocked(base+ResultRequestIDOffset, uint32(tx.request.RequestID))
 	m.putControlWordLocked(base+ResultTerminationCodeOffset, result.TerminationCode)
 	m.putControlWordLocked(base+ResultValidTokenOffset, valid+1)
+	return nil
+}
+
+// PublishEventLocked writes one event for this transaction, storing its valid
+// token last. The caller must hold m.mu (Start or a continuation). The event
+// stream is independent of the result stream.
+func (tx *ControlTransaction) PublishEventLocked(event ControlEvent) error {
+	m := tx.m
+	if !m.controlProtocolActiveLocked() {
+		return ErrControlProtocolInactive
+	}
+	base := ControlEventOffset
+	valid := m.controlWordLocked(base + EventValidTokenOffset)
+	ack := m.controlWordLocked(base + EventAckTokenOffset)
+	if valid != ack {
+		return &BusySlotError{Slot: "event", Token: PublicationToken(valid)}
+	}
+	if valid == math.MaxUint32 {
+		return ErrControlTokenExhausted
+	}
+	m.putControlWordLocked(base+EventKindOffset, uint32(event.Kind))
+	m.putControlWordLocked(base+EventReasonOffset, uint32(event.Reason))
+	m.putControlWordLocked(base+EventPIDOffset, event.PID)
+	m.putControlWordLocked(base+EventImageIDOffset, uint32(event.ImageID))
+	m.putControlWordLocked(base+EventRequestIDOffset, uint32(tx.request.RequestID))
+	m.putControlWordLocked(base+EventReservedOffset, 0)
+	m.putControlWordLocked(base+EventValidTokenOffset, valid+1)
 	return nil
 }
 
